@@ -1,0 +1,27 @@
+{
+  "formatVersion": 1,
+  "canonicalization": "RFC8785-JCS",
+  "signatureAlgorithm": "Ed25519",
+  "keyId": "test-key-2026",
+  "seedBase64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "snapshot": {
+    "schemaVersion": 1,
+    "evaluatorVersion": 1,
+    "project": "integrity",
+    "environment": "test",
+    "revision": 1,
+    "etag": "snapshot-1",
+    "generatedAt": "2026-07-01T00:00:00Z",
+    "flags": {
+      "enabled": {
+        "key": "enabled",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"off": false, "on": true}
+      }
+    }
+  },
+  "expectedChecksum": "c810876daf26413082dc647373717e043b7e43175ea28d00b073118ff356b1d7",
+  "expectedSignature": "RLvN2ukZJA9iOjAqBhsb36MX4/BuicPMULHSnd5p2xtzrzG5C/wCIr6NBa2AbnnSYxou0Fgwx1pS6WZp/PgQDg=="
+}

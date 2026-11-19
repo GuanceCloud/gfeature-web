@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GFeature 遥测 Demo</title>
+  <h1>GFeature 遥测 Demo</h1>
+  <p>同一个用户读取两次开关，观察两次求值与一次 RUM 曝光。OpenTelemetry 输出在浏览器控制台。</p>
+  <p id="variant" role="status">正在加载开关…</p>
+  <button id="checkout" type="button" disabled>模拟结账完成</button>
+  <pre id="events"></pre>
+  <script type="module" src="./dist/main.js"></script>
+</html>

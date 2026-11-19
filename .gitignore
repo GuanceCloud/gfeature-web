@@ -1,0 +1,19 @@
+/gfeature-center
+/data/
+/.gfeature-cache/
+
+# Language build and test artifacts
+**/target/
+**/build/
+**/dist/
+**/*.egg-info/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/node_modules/
+**/vendor/
+**/.test-dist/
+**/browser-smoke/bundle.js
+**/.phpunit.cache/
+
+/release-artifacts/

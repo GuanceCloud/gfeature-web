@@ -1,0 +1,74 @@
+{
+  "formatVersion": 1,
+  "current": {
+    "schemaVersion": 1,
+    "evaluatorVersion": 1,
+    "project": "revision",
+    "environment": "test",
+    "revision": 1,
+    "etag": "revision-1",
+    "flags": {
+      "base": {
+        "key": "base",
+        "type": "boolean",
+        "enabled": false,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false}
+      },
+      "dependent": {
+        "key": "dependent",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false},
+        "prerequisites": [{"flagKey": "base", "variant": "on"}],
+        "rules": [{"id": "dependent-on", "serve": {"variant": "on"}}]
+      },
+      "transitive": {
+        "key": "transitive",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false},
+        "prerequisites": [{"flagKey": "dependent", "variant": "on"}],
+        "rules": [{"id": "transitive-on", "serve": {"variant": "on"}}]
+      }
+    }
+  },
+  "next": {
+    "schemaVersion": 1,
+    "evaluatorVersion": 1,
+    "project": "revision",
+    "environment": "test",
+    "revision": 2,
+    "etag": "revision-2",
+    "flags": {
+      "base": {
+        "key": "base",
+        "type": "boolean",
+        "enabled": false,
+        "offVariant": "on",
+        "variants": {"on": true, "off": false}
+      },
+      "dependent": {
+        "key": "dependent",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false},
+        "prerequisites": [{"flagKey": "base", "variant": "on"}],
+        "rules": [{"id": "dependent-on", "serve": {"variant": "on"}}]
+      },
+      "transitive": {
+        "key": "transitive",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false},
+        "prerequisites": [{"flagKey": "dependent", "variant": "on"}],
+        "rules": [{"id": "transitive-on", "serve": {"variant": "on"}}]
+      }
+    }
+  },
+  "expectedChanged": ["base", "dependent", "transitive"]
+}

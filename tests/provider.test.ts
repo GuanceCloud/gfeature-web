@@ -1,0 +1,519 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import {
+  OpenFeature,
+  ProviderEvents,
+  ProviderStatus as OpenFeatureProviderStatus,
+  type EventDetails,
+  type Logger,
+} from '@openfeature/web-sdk';
+import { GFeatureWebProvider, Mode, ProviderState, resolveConfig } from '../src/index.js';
+import { contextObject } from '../src/context.js';
+import type { HttpTransport } from '../src/transport.js';
+import type { JsonObject } from '../src/types.js';
+
+const ROOT = new URL('../../', import.meta.url);
+const logger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
+
+test('official OpenFeature web client resolves synchronously from a snapshot', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8')) as JsonObject;
+  const tracked: string[] = [];
+  const provider = new GFeatureWebProvider({
+    project: 'conformance',
+    environment: 'test',
+    initialSnapshot: vectors.snapshot as JsonObject,
+    trackingHandler: (event) => { tracked.push(event.name); },
+  });
+  assert.equal(provider.hooks.length, 1);
+  assert.equal(provider.resolveBooleanEvaluation('rollout', false, {}, logger).errorCode, 'PROVIDER_NOT_READY');
+  await OpenFeature.setProviderAndWait(provider);
+  await OpenFeature.setContext({ targetingKey: 'user-3' });
+  const client = OpenFeature.getClient();
+  const details = client.getBooleanDetails('rollout', false);
+  assert.equal(details.value, true);
+  assert.equal(details.variant, 'on');
+  assert.equal(details.reason, 'SPLIT');
+  assert.equal(client.getNumberValue('disabled', Number.MAX_SAFE_INTEGER + 1), 0);
+  client.track('rollout-seen', { value: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(tracked, ['rollout-seen']);
+  assert.equal(provider.diagnostics().state, ProviderState.Ready);
+  await OpenFeature.close();
+  assert.equal(provider.resolveBooleanEvaluation('rollout', false, {}, logger).errorCode, 'PROVIDER_NOT_READY');
+  await assert.rejects(provider.refresh(), /shut down/);
+  await assert.rejects(provider.checkHealth(), /shut down/);
+  await assert.rejects(provider.updateTrustedSigningKeys({}), /shut down/);
+  provider.track('closed', {}, {});
+  assert.equal(provider.diagnostics().lastErrorOperation, 'track');
+});
+
+test('tracking contains synchronous handler failures', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8')) as JsonObject;
+  const provider = new GFeatureWebProvider({
+    project: 'conformance',
+    environment: 'test',
+    initialSnapshot: vectors.snapshot as JsonObject,
+    trackingHandler: () => { throw new Error('tracking boom'); },
+    telemetry: { disabled: true },
+  });
+  await provider.initialize({});
+  assert.doesNotThrow(() => provider.track('checkout', {}, { value: 1 }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(provider.diagnostics().lastErrorOperation, 'track');
+  assert.match(provider.diagnostics().lastError, /tracking boom/);
+  await provider.onClose();
+});
+
+test('tracking normalizes dates and rejects non-finite values', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8')) as JsonObject;
+  const events: Array<{ value: number; attributes: Record<string, unknown> }> = [];
+  const provider = new GFeatureWebProvider({
+    project: 'conformance', environment: 'test', initialSnapshot: vectors.snapshot as JsonObject,
+    trackingHandler: (event) => { events.push(event); }, telemetry: { disabled: true },
+  });
+  await provider.initialize({});
+  const createdAt = new Date('2026-07-01T02:03:04.005Z');
+  provider.track('checkout', {}, { value: 1, createdAt });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(events[0]?.attributes.createdAt, createdAt.toISOString());
+  provider.track('invalid', {}, { value: Number.NaN });
+  assert.equal(events.length, 1);
+  assert.equal(provider.diagnostics().lastErrorOperation, 'track');
+  await provider.onClose();
+});
+
+test('non-interoperable context numbers return INVALID_CONTEXT', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8')) as JsonObject;
+  const provider = new GFeatureWebProvider({
+    project: 'conformance', environment: 'test', initialSnapshot: vectors.snapshot as JsonObject,
+    telemetry: { disabled: true },
+  });
+  await provider.initialize({});
+  try {
+    for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+      const details = provider.resolveBooleanEvaluation('rollout', false, { targetingKey: 'user-3', value }, logger);
+      assert.equal(details.value, false);
+      assert.equal(details.errorCode, 'INVALID_CONTEXT');
+    }
+    const circular: Record<string, unknown> = { targetingKey: 'user-3' };
+    circular.self = circular;
+    const circularDetails = provider.resolveBooleanEvaluation('rollout', false, circular as never, logger);
+    assert.equal(circularDetails.errorCode, 'INVALID_CONTEXT');
+    const unicodeDetails = provider.resolveBooleanEvaluation('rollout', false, { targetingKey: 'user-3', value: '\uD800' }, logger);
+    assert.equal(unicodeDetails.errorCode, 'INVALID_CONTEXT');
+  } finally {
+    await provider.onClose();
+  }
+});
+
+test('evaluation context normalizes OpenFeature datetime values', () => {
+  const createdAt = new Date('2026-07-01T02:03:04.005Z');
+  assert.deepEqual(contextObject({ createdAt, nested: [createdAt] }), {
+    createdAt: createdAt.toISOString(), nested: [createdAt.toISOString()],
+  });
+  assert.throws(() => contextObject({ createdAt: new Date(Number.NaN) }), /invalid date/);
+});
+
+test('evaluation context rejects shared graphs before normalization expands them', () => {
+  assert.throws(() => contextObject({
+    targetingKey: 'user-3', attributes: sharedJsonGraph(),
+  }), /evaluation context exceeds JSON graph work budget 100000/);
+});
+
+test('shutdown before initialization is terminal', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8')) as JsonObject;
+  const provider = new GFeatureWebProvider({
+    project: 'conformance',
+    environment: 'test',
+    initialSnapshot: vectors.snapshot as JsonObject,
+    telemetry: { disabled: true },
+  });
+  await provider.onClose();
+  await assert.rejects(provider.initialize({}), /shut down/);
+  assert.equal(provider.diagnostics().state, ProviderState.NotReady);
+});
+
+test('concurrent local initialization owns one worker and shutdown stops polling', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8')) as JsonObject;
+  const source = vectors.snapshot as JsonObject;
+  let requests = 0;
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'conformance',
+    environment: 'test',
+    initialSnapshot: source,
+    transport: { fetch: async () => {
+      requests++;
+      return json(source);
+    } },
+    disableSse: true,
+    refreshIntervalMs: 5,
+    jitterRatio: 0,
+    telemetry: { disabled: true },
+  });
+  await Promise.all([provider.initialize({}), provider.initialize({})]);
+  assert.equal(requests, 1);
+  await sleep(15);
+  await provider.onClose();
+  const stoppedAt = requests;
+  await sleep(20);
+  assert.equal(requests, stoppedAt);
+});
+
+test('concurrent remote initialization owns one worker and shutdown stops polling', async () => {
+  const transport = new RemoteTransport();
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'demo',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport,
+    disableSse: true,
+    disableRemoteHealthCheck: true,
+    refreshIntervalMs: 5,
+    jitterRatio: 0,
+    telemetry: { disabled: true },
+  });
+  await Promise.all([
+    provider.initialize({ targetingKey: 'alice' }),
+    provider.initialize({ targetingKey: 'alice' }),
+  ]);
+  assert.equal(transport.targetingKeys.length, 1);
+  await sleep(15);
+  await provider.onClose();
+  const stoppedAt = transport.targetingKeys.length;
+  await sleep(20);
+  assert.equal(transport.targetingKeys.length, stoppedAt);
+});
+
+test('shutdown waits for an in-flight startup health check', async () => {
+  let startHealth!: () => void;
+  let releaseHealth!: () => void;
+  const healthStarted = new Promise<void>((resolve) => { startHealth = resolve; });
+  const healthRelease = new Promise<void>((resolve) => { releaseHealth = resolve; });
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'remote',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport: { fetch: async (input) => {
+      assert(input.endsWith('/healthz'));
+      startHealth();
+      await healthRelease;
+      return new Response(null, { status: 204 });
+    } },
+    telemetry: { disabled: true },
+  });
+  const initialization = provider.initialize({ targetingKey: 'alice' });
+  await healthStarted;
+  let closed = false;
+  const closing = provider.onClose().then(() => { closed = true; });
+  await sleep(0);
+  assert.equal(closed, false);
+  const failed = assert.rejects(initialization, /shut down/);
+  releaseHealth();
+  await Promise.all([failed, closing]);
+  assert.equal(closed, true);
+});
+
+test('remote mode bulk-loads each static context and keeps evaluation synchronous', async () => {
+  const transport = new RemoteTransport();
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'demo',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport,
+    disableSse: true,
+    refreshIntervalMs: 3_600_000,
+    telemetry: { disabled: true },
+  });
+  const changed: EventDetails[] = [];
+  provider.events.addHandler(ProviderEvents.ConfigurationChanged, (details) => { if (details) changed.push(details); });
+  try {
+    await OpenFeature.setContext({ targetingKey: 'alice' });
+    await OpenFeature.setProviderAndWait(provider);
+    const client = OpenFeature.getClient();
+    assert.equal(client.getStringValue('welcome', 'fallback'), 'hello-alice');
+    const codeDefault = client.getStringDetails('code-default', 'fallback');
+    assert.equal(codeDefault.value, 'fallback');
+    assert.equal(codeDefault.reason, 'DEFAULT');
+    assert.equal(codeDefault.errorCode, undefined);
+    await OpenFeature.setContext({ targetingKey: 'bob' });
+    const details = client.getStringDetails('welcome', 'fallback');
+    assert.equal(details.value, 'hello-bob');
+    assert.equal(details.variant, 'bob');
+    assert.deepEqual(changed[0]?.flagsChanged, ['welcome']);
+    assert.equal(transport.healthChecks, 1);
+    assert.deepEqual(transport.targetingKeys, ['alice', 'bob']);
+    assert.equal(transport.contextChangeUsedEtag, false);
+    await provider.refresh();
+    assert.equal(transport.anyBulkRequestUsedEtag, false);
+  } finally {
+    await OpenFeature.close();
+  }
+});
+
+test('remote mode requires targetingKey before becoming ready', async () => {
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'demo',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport: new RemoteTransport(),
+    disableSse: true,
+    logger,
+    telemetry: { disabled: true },
+  });
+  await assert.rejects(provider.initialize({}), /targetingKey/);
+  await provider.onClose();
+});
+
+test('remote mode rejects malformed errorCode fields', async () => {
+  const transport = new RemoteTransport();
+  transport.malformedErrorCode = true;
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'demo',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport,
+    disableSse: true,
+    disableRemoteHealthCheck: true,
+    telemetry: { disabled: true },
+  });
+  await assert.rejects(provider.initialize({ targetingKey: 'alice' }), /invalid errorCode/);
+  await provider.onClose();
+});
+
+test('official Web SDK is READY while diagnostics expose initial degradation', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8')) as JsonObject;
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'conformance',
+    environment: 'test',
+    initialSnapshot: vectors.snapshot as JsonObject,
+    transport: { fetch: async () => json({ error: 'offline' }, 503) },
+    disableSse: true,
+    retryInitialMs: 10_000,
+    telemetry: { disabled: true },
+  });
+  try {
+    await OpenFeature.setProviderAndWait(provider);
+    assert.equal(OpenFeature.getClient().providerStatus, OpenFeatureProviderStatus.READY);
+    assert.equal(provider.diagnostics().state, ProviderState.Stale);
+  } finally {
+    await OpenFeature.close();
+  }
+});
+
+test('remote refreshes never restore an older context or expose its values', async () => {
+  const transport = new RacingRemoteTransport();
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'demo',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport,
+    disableSse: true,
+    disableRemoteHealthCheck: true,
+    refreshIntervalMs: 3_600_000,
+    telemetry: { disabled: true },
+  });
+  try {
+    await provider.initialize({ targetingKey: 'alice' });
+    const contextChange = provider.onContextChange(
+      { targetingKey: 'alice' },
+      { targetingKey: 'bob' },
+    );
+    await transport.bobStarted;
+    assert.equal(provider.resolveStringEvaluation('welcome', 'fallback', { targetingKey: 'bob' }, logger).value, 'fallback');
+    const refresh = provider.refresh();
+    transport.releaseBob();
+    await Promise.all([contextChange, refresh]);
+    assert.deepEqual(transport.targetingKeys, ['alice', 'bob', 'bob']);
+    assert.equal(provider.resolveStringEvaluation('welcome', 'fallback', { targetingKey: 'bob' }, logger).value, 'hello-bob');
+  } finally {
+    await provider.onClose();
+  }
+});
+
+test('remote refresh rejects an unsolicited 304 instead of extending context results', async () => {
+  const transport = new RemoteTransport();
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'demo',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport,
+    disableSse: true,
+    disableRemoteHealthCheck: true,
+    refreshIntervalMs: 3_600_000,
+    telemetry: { disabled: true },
+  });
+  try {
+    await provider.initialize({ targetingKey: 'alice' });
+    transport.notModified = true;
+    await assert.rejects(provider.refresh(), /unexpected HTTP 304/);
+    assert.equal(provider.diagnostics().state, ProviderState.Stale);
+  } finally {
+    await provider.onClose();
+  }
+});
+
+test('remote mode rejects bulk results without a positive revision', async () => {
+  const transport = new RemoteTransport();
+  transport.revision = undefined;
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'demo',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport,
+    disableSse: true,
+    disableRemoteHealthCheck: true,
+    telemetry: { disabled: true },
+  });
+  try {
+    await assert.rejects(provider.initialize({ targetingKey: 'alice' }), /invalid revision/);
+  } finally {
+    await provider.onClose();
+  }
+});
+
+test('remote mode retains the current map when a replica returns a lower revision', async () => {
+  const transport = new RemoteTransport();
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test',
+    project: 'demo',
+    environment: 'web',
+    mode: Mode.RemoteOfrep,
+    transport,
+    disableSse: true,
+    disableRemoteHealthCheck: true,
+    refreshIntervalMs: 3_600_000,
+    telemetry: { disabled: true },
+  });
+  try {
+    await provider.initialize({ targetingKey: 'alice' });
+    transport.revision = 6;
+    await assert.rejects(provider.refresh(), /regressed from 7 to 6/);
+    assert.equal(provider.resolveStringEvaluation('welcome', 'fallback', { targetingKey: 'alice' }, logger).value, 'hello-alice');
+    assert.equal(provider.diagnostics().revision, 7);
+  } finally {
+    await provider.onClose();
+  }
+});
+
+class RemoteTransport implements HttpTransport {
+  healthChecks = 0;
+  targetingKeys: string[] = [];
+  contextChangeUsedEtag = false;
+  anyBulkRequestUsedEtag = false;
+  notModified = false;
+  malformedErrorCode = false;
+  revision: unknown = 7;
+
+  async fetch(input: string, init: RequestInit): Promise<Response> {
+    if (input.endsWith('/healthz')) {
+      this.healthChecks++;
+      return json({ status: 'ok' });
+    }
+    if (!input.endsWith('/ofrep/v1/evaluate/flags')) return json({ error: 'not found' }, 404);
+    if (this.notModified) return new Response(null, { status: 304 });
+    const body = JSON.parse(String(init.body)) as { context: { targetingKey: string } };
+    this.targetingKeys.push(body.context.targetingKey);
+    const usedEtag = header(init.headers, 'if-none-match') !== '';
+    this.anyBulkRequestUsedEtag ||= usedEtag;
+    if (this.targetingKeys.length === 2) this.contextChangeUsedEtag = usedEtag;
+    const key = body.context.targetingKey;
+    if (this.malformedErrorCode) {
+      return json({ flags: [{ key: 'welcome', value: true, errorCode: 0 }], metadata: { revision: 7 } });
+    }
+    return json({
+      flags: [
+        { key: 'welcome', value: `hello-${key}`, variant: key, reason: 'TARGETING_MATCH', metadata: { audience: key } },
+        { key: 'code-default', reason: 'DEFAULT' },
+      ],
+      metadata: { ...(this.revision === undefined ? {} : { revision: this.revision }), etag: 'snapshot-7' },
+    }, 200, { etag: 'snapshot-7' });
+  }
+}
+
+class RacingRemoteTransport implements HttpTransport {
+  readonly targetingKeys: string[] = [];
+  readonly bobStarted: Promise<void>;
+  private startBob!: () => void;
+  private readonly bobRelease: Promise<void>;
+  private release!: () => void;
+
+  constructor() {
+    this.bobStarted = new Promise((resolve) => { this.startBob = resolve; });
+    this.bobRelease = new Promise((resolve) => { this.release = resolve; });
+  }
+
+  releaseBob(): void { this.release(); }
+
+  async fetch(input: string, init: RequestInit): Promise<Response> {
+    if (!input.endsWith('/ofrep/v1/evaluate/flags')) return json({ error: 'not found' }, 404);
+    const body = JSON.parse(String(init.body)) as { context: { targetingKey: string } };
+    const key = body.context.targetingKey;
+    this.targetingKeys.push(key);
+    if (key === 'bob' && this.targetingKeys.filter((value) => value === 'bob').length === 1) {
+      this.startBob();
+      await this.bobRelease;
+    }
+    return json({
+      flags: [{ key: 'welcome', value: `hello-${key}`, variant: key, reason: 'TARGETING_MATCH' }],
+      metadata: { revision: 7, etag: 'snapshot-7' },
+    });
+  }
+}
+
+function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+}
+
+function header(headers: HeadersInit | undefined, name: string): string {
+  return new Headers(headers).get(name) ?? '';
+}
+
+function sleep(duration: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, duration));
+}
+
+function sharedJsonGraph(): JsonObject {
+  let value: JsonObject = { leaf: true };
+  for (let level = 0; level < 16; level++) value = { left: value, right: value };
+  return value;
+}
+
+test('DataWay fetches the configured project and environment after public config resolution', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8'));
+  const paths: string[] = [];
+  const resolved = resolveConfig({
+    endpoint: 'https://dataway.test', project: 'conformance', environment: 'test', applicationId: 'rum-checkout', clientToken: 'example', disableSse: true,
+    transport: { async fetch(input, init) {
+      const url = new URL(input);
+      paths.push(url.pathname);
+      assert.equal(url.searchParams.has('app_id'), false);
+      assert.equal(url.searchParams.get('project'), 'conformance');
+      assert.equal(url.searchParams.get('environment'), 'test');
+      assert.equal(new Headers(init.headers).get('X-Application-Id'), 'rum-checkout');
+      assert.equal(url.searchParams.get('to_headless'), 'true');
+      assert.equal(url.searchParams.has('token'), false);
+      assert.equal(new Headers(init.headers).get('X-Token'), 'example');
+      assert.equal(new Headers(init.headers).has('Authorization'), false);
+      return Response.json(vectors.snapshot);
+    } },
+  });
+  const provider = new GFeatureWebProvider(resolved);
+  try {
+    await provider.initialize({ targetingKey: 'user-3' });
+    assert.deepEqual(paths, ['/v1/gfeature/snapshot']);
+    assert.equal((await provider.resolveBooleanEvaluation('rollout', false, { targetingKey: 'user-3' }, logger)).value, true);
+  } finally {
+    await provider.onClose();
+  }
+});

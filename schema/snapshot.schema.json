@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gfeature.dev/schema/snapshot-v1.json",
+  "title": "GFeature Snapshot v1",
+  "type": "object",
+  "required": ["schemaVersion", "evaluatorVersion", "project", "environment", "revision", "flags"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "evaluatorVersion": {"const": 1},
+    "project": {"type": "string", "minLength": 1},
+    "environment": {"type": "string", "minLength": 1},
+    "revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "etag": {"type": "string", "pattern": "^[^\\r\\n]*$"},
+    "generatedAt": {"type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?(?:Z|[+-]\\d{2}:\\d{2})$"},
+    "segments": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/segment"}
+    },
+    "flags": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {"$ref": "#/$defs/flag"}
+    },
+    "integrity": {"$ref": "#/$defs/integrity"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"integrity": {"required": ["signature"]}}, "required": ["integrity"]},
+      "then": {"required": ["generatedAt"]}
+    }
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "segment": {
+      "type": "object",
+      "required": ["key"],
+      "properties": {
+        "key": {"type": "string", "minLength": 1},
+        "included": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "excluded": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "conditions": {"type": "array", "items": {"$ref": "#/$defs/condition"}, "minItems": 1}
+      },
+      "anyOf": [
+        {"required": ["included"]},
+        {"required": ["excluded"]},
+        {"required": ["conditions"]}
+      ],
+      "additionalProperties": false
+    },
+    "flag": {
+      "type": "object",
+      "required": ["key", "type", "enabled", "offVariant", "variants"],
+      "properties": {
+        "key": {"type": "string", "minLength": 1},
+        "type": {"enum": ["boolean", "string", "number", "object"]},
+        "enabled": {"type": "boolean"},
+        "offVariant": {"type": "string", "minLength": 1},
+        "variants": {"type": "object", "minProperties": 1},
+        "prerequisites": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/prerequisite"}
+        },
+        "rules": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/rule"}
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": {"type": ["boolean", "string", "number"]}
+        }
+      },
+      "additionalProperties": false
+    },
+    "prerequisite": {
+      "type": "object",
+      "required": ["flagKey", "variant"],
+      "properties": {
+        "flagKey": {"type": "string", "minLength": 1},
+        "variant": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
+    "rule": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "segment": {"type": "string", "minLength": 1},
+        "timeWindow": {"$ref": "#/$defs/timeWindow"},
+        "conditions": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/condition"}
+        },
+        "serve": {"$ref": "#/$defs/serve"},
+        "percentage": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/allocation"},
+          "minItems": 1
+        }
+      },
+      "oneOf": [
+        {"required": ["serve"], "not": {"required": ["percentage"]}},
+        {"required": ["percentage"], "not": {"required": ["serve"]}}
+      ],
+      "additionalProperties": false
+    },
+    "timeWindow": {
+      "type": "object",
+      "properties": {
+        "start": {"type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?(?:Z|[+-]\\d{2}:\\d{2})$"},
+        "end": {"type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?(?:Z|[+-]\\d{2}:\\d{2})$"}
+      },
+      "anyOf": [{"required": ["start"]}, {"required": ["end"]}],
+      "additionalProperties": false
+    },
+    "condition": {
+      "type": "object",
+      "required": ["attribute", "operator"],
+      "properties": {
+        "attribute": {"type": "string", "minLength": 1},
+        "operator": {
+          "enum": [
+            "equals", "not_equals", "in", "not_in", "starts_with", "ends_with",
+            "greater_than", "greater_or_equal", "less_than", "less_or_equal", "exists"
+          ]
+        },
+        "value": true,
+        "values": {"type": "array", "minItems": 1}
+      },
+      "additionalProperties": false
+    },
+    "serve": {
+      "type": "object",
+      "required": ["variant"],
+      "properties": {"variant": {"type": "string", "minLength": 1}},
+      "additionalProperties": false
+    },
+    "allocation": {
+      "type": "object",
+      "required": ["variant", "weight"],
+      "properties": {
+        "variant": {"type": "string", "minLength": 1},
+        "weight": {"type": "integer", "minimum": 0, "maximum": 10000}
+      },
+      "additionalProperties": false
+    },
+    "integrity": {
+      "type": "object",
+      "required": ["algorithm", "canonicalization", "checksum"],
+      "properties": {
+        "algorithm": {"const": "sha256"},
+        "canonicalization": {"const": "JCS"},
+        "checksum": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "keyId": {"type": "string", "minLength": 1},
+        "signatureAlgorithm": {"const": "ed25519"},
+        "signature": {"type": "string", "minLength": 1}
+      },
+      "if": {"required": ["signature"]},
+      "then": {"required": ["keyId", "signatureAlgorithm"]},
+      "additionalProperties": false
+    }
+  }
+}

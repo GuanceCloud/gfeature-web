@@ -1,0 +1,251 @@
+{
+  "formatVersion": 1,
+  "evaluatorVersion": 1,
+  "snapshot": {
+    "schemaVersion": 1,
+    "evaluatorVersion": 1,
+    "project": "conformance",
+    "environment": "test",
+    "revision": 42,
+    "etag": "snapshot-42",
+    "segments": {
+      "beta": {
+        "key": "beta",
+        "included": ["user-beta"],
+        "excluded": ["user-blocked"],
+        "conditions": [
+          {
+            "attribute": "country",
+            "operator": "in",
+            "values": ["SG", "CN"]
+          }
+        ]
+      }
+    },
+    "flags": {
+      "segment-window": {
+        "key": "segment-window",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false},
+        "rules": [
+          {
+            "id": "beta-2026",
+            "segment": "beta",
+            "timeWindow": {
+              "start": "2026-01-01T00:00:00Z",
+              "end": "2027-01-01T00:00:00Z"
+            },
+            "serve": {"variant": "on"}
+          }
+        ]
+      },
+      "prerequisite": {
+        "key": "prerequisite",
+        "type": "string",
+        "enabled": true,
+        "offVariant": "old",
+        "variants": {"old": "old", "new": "new"},
+        "prerequisites": [
+          {"flagKey": "segment-window", "variant": "on"}
+        ],
+        "rules": [
+          {"id": "dependency-met", "serve": {"variant": "new"}}
+        ]
+      },
+      "rollout": {
+        "key": "rollout",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false},
+        "rules": [
+          {
+            "id": "half",
+            "percentage": [
+              {"variant": "on", "weight": 5000},
+              {"variant": "off", "weight": 5000}
+            ]
+          }
+        ]
+      },
+      "disabled": {
+        "key": "disabled",
+        "type": "number",
+        "enabled": false,
+        "offVariant": "zero",
+        "variants": {"zero": 0, "one": 1}
+      },
+      "object-equals": {
+        "key": "object-equals",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false},
+        "rules": [
+          {
+            "id": "same-object",
+            "conditions": [
+              {
+                "attribute": "profile",
+                "operator": "equals",
+                "value": {"tier": "pro", "region": "sg"}
+              }
+            ],
+            "serve": {"variant": "on"}
+          }
+        ]
+      },
+      "array-equals": {
+        "key": "array-equals",
+        "type": "boolean",
+        "enabled": true,
+        "offVariant": "off",
+        "variants": {"on": true, "off": false},
+        "rules": [
+          {
+            "id": "same-array",
+            "conditions": [
+              {"attribute": "sequence", "operator": "equals", "value": [1, 2]}
+            ],
+            "serve": {"variant": "on"}
+          }
+        ]
+      },
+      "strict-context": {
+        "key": "strict-context", "type": "boolean", "enabled": true,
+        "offVariant": "off", "variants": {"off": false, "on": true},
+        "rules": [
+          {"id": "own-property", "conditions": [{"attribute": "constructor", "operator": "exists"}], "serve": {"variant": "on"}},
+          {"id": "verified", "conditions": [{"attribute": "profile", "operator": "equals", "value": {"verified": [true]}}], "serve": {"variant": "on"}}
+        ]
+      },
+      "object-value": {
+        "key": "object-value",
+        "type": "object",
+        "enabled": true,
+        "offVariant": "value",
+        "variants": {"value": {"nested": {"enabled": true}, "items": [1, 2]}}
+      }
+    }
+  },
+  "cases": [
+    {"name": "absent prototype property", "flagKey": "strict-context", "defaultValue": false, "context": {}, "now": "2026-07-01T00:00:00Z", "expected": {"value": false, "variant": "off", "reason": "DEFAULT"}},
+    {"name": "explicit constructor attribute", "flagKey": "strict-context", "defaultValue": false, "context": {"constructor": "declared"}, "now": "2026-07-01T00:00:00Z", "expected": {"value": true, "variant": "on", "reason": "TARGETING_MATCH", "ruleId": "own-property"}},
+    {"name": "nested numeric one is not boolean true", "flagKey": "strict-context", "defaultValue": false, "context": {"profile": {"verified": [1]}}, "now": "2026-07-01T00:00:00Z", "expected": {"value": false, "variant": "off", "reason": "DEFAULT"}},
+    {"name": "nested boolean matches", "flagKey": "strict-context", "defaultValue": false, "context": {"profile": {"verified": [true]}}, "now": "2026-07-01T00:00:00Z", "expected": {"value": true, "variant": "on", "reason": "TARGETING_MATCH", "ruleId": "verified"}},
+    {
+      "name": "explicit segment inclusion inside time window",
+      "flagKey": "segment-window",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-beta"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": true, "variant": "on", "reason": "TARGETING_MATCH", "ruleId": "beta-2026"}
+    },
+    {
+      "name": "segment condition inside time window",
+      "flagKey": "segment-window",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-country", "country": "SG"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": true, "variant": "on", "reason": "TARGETING_MATCH", "ruleId": "beta-2026"}
+    },
+    {
+      "name": "explicit exclusion wins",
+      "flagKey": "segment-window",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-blocked", "country": "SG"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": false, "variant": "off", "reason": "DEFAULT"}
+    },
+    {
+      "name": "end of time window is exclusive",
+      "flagKey": "segment-window",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-beta"},
+      "now": "2027-01-01T00:00:00Z",
+      "expected": {"value": false, "variant": "off", "reason": "DEFAULT"}
+    },
+    {
+      "name": "prerequisite met",
+      "flagKey": "prerequisite",
+      "defaultValue": "fallback",
+      "context": {"targetingKey": "user-beta"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": "new", "variant": "new", "reason": "TARGETING_MATCH", "ruleId": "dependency-met"}
+    },
+    {
+      "name": "prerequisite failed",
+      "flagKey": "prerequisite",
+      "defaultValue": "fallback",
+      "context": {"targetingKey": "ordinary"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": "old", "variant": "old", "reason": "PREREQUISITE_FAILED"}
+    },
+    {
+      "name": "percentage first bucket",
+      "flagKey": "rollout",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-3"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": true, "variant": "on", "reason": "SPLIT", "ruleId": "half"}
+    },
+    {
+      "name": "percentage second bucket",
+      "flagKey": "rollout",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-42"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": false, "variant": "off", "reason": "SPLIT", "ruleId": "half"}
+    },
+    {
+      "name": "disabled flag",
+      "flagKey": "disabled",
+      "defaultValue": 99,
+      "context": {"targetingKey": "user-1"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": 0, "variant": "zero", "reason": "DISABLED"}
+    },
+    {
+      "name": "missing flag",
+      "flagKey": "missing",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-1"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": false, "reason": "ERROR", "errorCode": "FLAG_NOT_FOUND"}
+    },
+    {
+      "name": "default type mismatch",
+      "flagKey": "rollout",
+      "defaultValue": "fallback",
+      "context": {"targetingKey": "user-1"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": "fallback", "reason": "ERROR", "errorCode": "TYPE_MISMATCH"}
+    },
+    {
+      "name": "object equality ignores property order",
+      "flagKey": "object-equals",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-object", "profile": {"region": "sg", "tier": "pro"}},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": true, "variant": "on", "reason": "TARGETING_MATCH", "ruleId": "same-object"}
+    },
+    {
+      "name": "array equality retains element order",
+      "flagKey": "array-equals",
+      "defaultValue": false,
+      "context": {"targetingKey": "user-array", "sequence": [2, 1]},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": false, "variant": "off", "reason": "DEFAULT"}
+    },
+    {
+      "name": "object variant",
+      "flagKey": "object-value",
+      "defaultValue": {},
+      "context": {"targetingKey": "user-object-value"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": {"nested": {"enabled": true}, "items": [1, 2]}, "variant": "value", "reason": "DEFAULT"}
+    }
+  ]
+}
