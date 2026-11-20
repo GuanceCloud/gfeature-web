@@ -68,6 +68,9 @@ export function remoteResolution<T extends JsonValue>(flag: RemoteFlag | undefin
       metadata: { ...flag.metadata },
     };
   }
+  if (flag.value === undefined && (flag.variant !== undefined || !['', 'DEFAULT', 'UNKNOWN'].includes(flag.reason))) {
+    return { value: defaultValue, reason: 'ERROR', errorCode: 'PARSE_ERROR', errorMessage: 'remote evaluation selected a result without a value', metadata: {} };
+  }
   return {
     value: flag.value === undefined ? defaultValue : JSON.parse(JSON.stringify(flag.value)) as T,
     reason: flag.reason,

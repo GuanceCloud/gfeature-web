@@ -15,6 +15,7 @@ const ROOT = new URL('../../', import.meta.url);
 test('verified browser storage cache is used as a stale offline fallback', async () => {
   const storage = new MemoryStorage();
   const cache = new BrowserStorageCache(storage, 'demo', 'web');
+  await cache.save(JSON.stringify(snapshot(99, false))); // Legacy entry has no known center.
   const transport = new SnapshotTransport(snapshot(2, true));
   const online = new GFeatureWebProvider({
     endpoint: 'https://flags.example.test',
@@ -31,13 +32,19 @@ test('verified browser storage cache is used as a stale offline fallback', async
   assert.equal(online.diagnostics().revision, 2);
   await online.onClose();
 
-  const offline = new GFeatureWebProvider({ project: 'demo', environment: 'web', cache, telemetry: { disabled: true } });
+  const options = {
+    project: 'demo', environment: 'web', cache, disableSse: true,
+    transport: { async fetch() { throw new Error('offline'); } }, telemetry: { disabled: true },
+  };
+  const offline = new GFeatureWebProvider({ ...options, endpoint: 'https://flags.example.test/' });
+  const other = new GFeatureWebProvider({ ...options, endpoint: 'https://other.example.test' });
   try {
     await offline.initialize({});
     assert.equal(offline.diagnostics().snapshotSource, SnapshotSource.Cache);
     assert.equal(offline.resolveBooleanEvaluation('feature', false, {}, logger).value, true);
+    await assert.rejects(other.initialize({}), /offline/);
   } finally {
-    await offline.onClose();
+    await Promise.all([offline.onClose(), other.onClose()]);
   }
 });
 
@@ -59,8 +66,8 @@ test('a verified browser snapshot repairs rejected storage entries', async () =>
 test('a delayed repair preserves a newer snapshot saved by another provider', async () => {
   const storage = new MemoryStorage();
   const cache = new BrowserStorageCache(storage, 'demo', 'web');
-  storage.setItem(cache.key, '{broken');
-  const peer = new BrowserStorageCache(storage, 'demo', 'web');
+  const peer = cache.forCredentials('https://flags.example.test', '', 'demo', 'web');
+  storage.setItem(peer.key, '{broken');
   const provider = new GFeatureWebProvider({
     project: 'demo', environment: 'web', endpoint: 'https://flags.example.test', disableSse: true, cache,
     transport: { async fetch() {
@@ -84,7 +91,8 @@ test('browser cache repair fails closed on storage errors', async () => {
 test('the runtime rebuilds a schema-rejected browser cache after a verified refresh', async () => {
   const storage = new MemoryStorage();
   const cache = new BrowserStorageCache(storage, 'demo', 'web');
-  storage.setItem(cache.key, JSON.stringify({ version: 1, storedAt: Date.now(), payload: JSON.stringify({ revision: 99 }) }));
+  const scoped = cache.forCredentials('https://flags.example.test', '', 'demo', 'web');
+  storage.setItem(scoped.key, JSON.stringify({ version: 1, storedAt: Date.now(), payload: JSON.stringify({ revision: 99 }) }));
   const provider = new GFeatureWebProvider({
     endpoint: 'https://flags.example.test', project: 'demo', environment: 'web',
     transport: new SnapshotTransport(snapshot(4, true)), cache, disableSse: true,
@@ -94,7 +102,7 @@ test('the runtime rebuilds a schema-rejected browser cache after a verified refr
   try {
     await provider.initialize({});
     assert.equal(provider.diagnostics().revision, 4);
-    assert.equal(JSON.parse((await cache.load())!.payload).revision, 4);
+    assert.equal(JSON.parse((await scoped.load())!.payload).revision, 4);
   } finally {
     await provider.onClose();
   }

@@ -1,5 +1,6 @@
 import type { ResolvedConfig } from './config.js';
 import { DeliveryWorkers } from './delivery.js';
+import { contextObject } from './context.js';
 import { canonicalize } from './jcs.js';
 import { OfrepClient, remoteResolution, type RemoteFlag } from './ofrep.js';
 import { errorResolution } from './resolution.js';
@@ -10,22 +11,28 @@ import { Telemetry } from './telemetry.js';
 import { Transport } from './transport.js';
 import { SnapshotSource, type Diagnostics, type JsonObject, type JsonValue, type Resolution } from './types.js';
 
+interface ContextCache {
+  key: string;
+  context: JsonObject;
+  state: RuntimeState;
+  flags?: Map<string, RemoteFlag>;
+  revision: number;
+  etag: string;
+  loading?: Promise<void>;
+  queue?: Promise<void>;
+}
+
 export class RemoteRuntime implements ProviderRuntime {
   readonly transport: Transport;
   readonly logger;
-  readonly ofrep: OfrepClient;
+  private readonly ofrep: OfrepClient;
   private readonly state: RuntimeState;
-  private flags = new Map<string, RemoteFlag>();
-  private loaded = false;
-  private context: JsonObject = {};
-  private contextKey = '';
-  private desiredContext: JsonObject = {};
-  private contextVersion = 0;
+  private readonly caches = new Map<string, ContextCache>();
   private revision = 0;
   private etag = '';
   private workers: DeliveryWorkers | undefined;
-  private initializing: Promise<boolean> | undefined;
-  private queue: Promise<void> = Promise.resolve();
+  private startupHealth: Promise<void> | undefined;
+  private readonly pending = new Set<Promise<void>>();
   private closed = false;
 
   constructor(readonly config: ResolvedConfig, readonly telemetry: Telemetry, private readonly events: RuntimeEvents) {
@@ -37,65 +44,92 @@ export class RemoteRuntime implements ProviderRuntime {
 
   async initialize(context: JsonObject): Promise<boolean> {
     if (this.closed) throw new Error('provider is shut down');
-    if (this.state.initialized) return this.state.stale;
-    if (this.initializing) return this.initializing;
-    const operation = this.initializeOnce(context);
-    this.initializing = operation;
-    try { return await operation; }
-    finally { if (this.initializing === operation) this.initializing = undefined; }
-  }
-
-  private async initializeOnce(context: JsonObject): Promise<boolean> {
-    const request = this.selectContext(context);
-    await this.refreshContext(request.context, false, request.version);
+    const cache = this.cacheFor(context);
+    if (cache.flags) return cache.state.stale;
+    if (!this.config.disableRemoteHealthCheck && !this.state.initialized) {
+      this.startupHealth ??= this.checkHealth().catch(error => { this.startupHealth = undefined; throw error; });
+      await this.startupHealth;
+    }
     if (this.closed) throw new Error('provider is shut down');
-    this.state.initialize();
-    this.workers = new DeliveryWorkers(this);
-    this.workers.start();
+    if (this.caches.get(cache.key) !== cache) return false;
+    cache.loading ??= this.refreshContext(cache, this.state.initialized).finally(() => { delete cache.loading; });
+    await cache.loading;
     return false;
   }
 
-  async onContextChange(context: JsonObject): Promise<void> {
+  startWorkers(): void {
+    if (this.closed || this.workers) return;
+    this.workers = new DeliveryWorkers(this);
+    this.workers.start();
+  }
+
+  async checkHealth(): Promise<void> {
+    try {
+      await this.ofrep.checkHealth();
+      this.clearError('health');
+    } catch (error) {
+      this.recordError('health', error);
+      throw error;
+    }
+  }
+
+  async onContextChange(context: JsonObject, previousKey: string | undefined, stillActive: boolean): Promise<void> {
     if (this.closed) throw new Error('provider is shut down');
-    const request = this.selectContext(context);
-    await this.refreshContext(request.context, true, request.version);
+    const previousFlags = previousKey === undefined ? undefined : this.caches.get(previousKey)?.flags;
+    const cache = this.cacheFor(context);
+    if (previousKey !== undefined && cache.key !== previousKey && !stillActive) this.releaseContext(previousKey);
+    if (!this.state.initialized) {
+      await this.initialize(context);
+      return;
+    }
+    await this.refreshContext(cache, true, previousFlags);
+  }
+
+  releaseContext(key: string): void {
+    this.caches.delete(key);
+    this.state.stale = [...this.caches.values()].some(cache => cache.state.stale);
   }
 
   async shutdown(): Promise<void> {
     this.closed = true;
-    this.contextVersion++;
+    this.caches.clear();
     const wasActive = this.state.initialized || this.workers !== undefined;
     if (wasActive) this.state.beginShutdown();
-    await this.initializing?.catch(() => undefined);
+    await this.startupHealth?.catch(() => undefined);
     await this.workers?.stop();
     this.workers = undefined;
-    await this.queue;
+    await Promise.allSettled(this.pending);
     if (wasActive) this.state.finishShutdown();
   }
 
-  refresh(emitEvents = true): Promise<void> {
-    if (this.closed) return Promise.reject(new Error('provider is shut down'));
-    return this.refreshContext(clone(this.desiredContext), emitEvents, this.contextVersion);
+  async refresh(emitEvents = true): Promise<void> {
+    if (this.closed) throw new Error('provider is shut down');
+    if (!this.state.initialized && !this.config.disableRemoteHealthCheck && !this.startupHealth) {
+      await this.checkHealth();
+    }
+    const results = await Promise.allSettled([...this.caches.values()].map(cache => this.refreshContext(cache, emitEvents)));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
   }
 
   evaluate<T extends JsonValue>(flagKey: string, defaultValue: T, context: JsonObject): Resolution<T> {
     if (!this.state.initialized || this.closed) return errorResolution(defaultValue, 'PROVIDER_NOT_READY', 'provider is not initialized');
-    if (!this.loaded) return errorResolution(defaultValue, 'PROVIDER_NOT_READY', 'provider has no remote evaluation cache');
-    if (serializedContext(context) !== this.contextKey) {
-      return errorResolution(defaultValue, 'PROVIDER_NOT_READY', 'remote evaluation cache does not match the current context');
-    }
-    if (this.state.maxStaleExceeded()) return errorResolution(defaultValue, 'GENERAL', 'remote evaluation cache exceeded max stale duration');
-    const result = remoteResolution(this.flags.get(flagKey), defaultValue);
-    if (this.state.stale && !result.errorCode) result.reason = 'STALE';
-    if (this.state.loadedAt) result.metadata['gfeature.snapshot_age_ms'] = Math.max(0, Date.now() - this.state.loadedAt.getTime());
-    if (this.revision) result.metadata['gfeature.snapshot_revision'] = this.revision;
+    const cache = this.caches.get(canonicalize(context));
+    if (!cache?.flags) return errorResolution(defaultValue, 'PROVIDER_NOT_READY', 'no remote evaluation cache for this context');
+    if (cache.state.maxStaleExceeded()) return errorResolution(defaultValue, 'GENERAL', 'remote evaluation cache exceeded max stale duration');
+    const result = remoteResolution(cache.flags.get(flagKey), defaultValue);
+    cache.state.applyFreshness(result);
+    result.metadata['gfeature.snapshot_revision'] = cache.revision;
     return result;
   }
 
   readyForEvaluation(): boolean { return this.state.initialized && !this.closed; }
   isClosed(): boolean { return this.closed; }
 
-  diagnostics(): Diagnostics { return this.state.diagnostics(this.revision, this.etag); }
+  diagnostics(context?: JsonObject): Diagnostics {
+    const cache = context && this.caches.get(canonicalize(context));
+    return (cache?.state ?? this.state).diagnostics(cache?.revision ?? this.revision, cache?.etag ?? this.etag);
+  }
   currentRevision(): number { return this.revision; }
   currentEtag(): string { return this.etag; }
   setSseConnected(connected: boolean): void { this.state.setSseConnected(connected); }
@@ -107,56 +141,77 @@ export class RemoteRuntime implements ProviderRuntime {
     this.logger.warn('gfeature operation failed', error);
   }
 
-  private selectContext(context: JsonObject): { context: JsonObject; version: number } {
-    this.desiredContext = clone(context);
-    this.contextVersion++;
-    return { context: clone(this.desiredContext), version: this.contextVersion };
+  private cacheFor(context: JsonObject): ContextCache {
+    const key = canonicalize(context);
+    let cache = this.caches.get(key);
+    if (!cache) {
+      cache = { key, context: clone(context), state: new RuntimeState(this.config), revision: 0, etag: '' };
+      this.caches.set(key, cache);
+    }
+    return cache;
   }
 
-  private refreshContext(context: JsonObject, emitEvents: boolean, version: number): Promise<void> {
-    const operation = this.queue.then(() => this.telemetry.operation('gfeature.snapshot.refresh', async () => {
+  private refreshContext(cache: ContextCache, emitEvents: boolean, previousFlags?: Map<string, RemoteFlag>): Promise<void> {
+    const operation = (cache.queue ?? Promise.resolve()).then(() => this.telemetry.operation('gfeature.snapshot.refresh', async () => {
       if (this.closed) throw new Error('provider is shut down');
-      try { await this.fetchEvaluations(context, emitEvents, version); }
+      try { await this.fetchEvaluations(cache, emitEvents, previousFlags); }
       catch (error) {
-        if (version === this.contextVersion) this.markRefreshFailure(error, emitEvents);
+        if (this.caches.get(cache.key) !== cache && !this.closed) return;
+        this.markRefreshFailure(cache, error, emitEvents);
         throw error;
       }
     }));
-    this.queue = operation.catch(() => undefined);
+    this.pending.add(operation);
+    cache.queue = operation.catch(() => undefined).then(() => { this.pending.delete(operation); });
     return operation;
   }
 
-  private async fetchEvaluations(context: JsonObject, emitEvents: boolean, version: number): Promise<void> {
+  private async fetchEvaluations(cache: ContextCache, emitEvents: boolean, previousFlags?: Map<string, RemoteFlag>): Promise<void> {
     // Bulk results can change at a time-window boundary without a new snapshot
     // revision, so remote browser refreshes must not be short-circuited by ETag.
-    const result = await this.ofrep.evaluateAll(context);
-    if (version !== this.contextVersion) return;
-    if (this.revision && result.revision < this.revision) {
-      throw new Error(`remote revision regressed from ${this.revision} to ${result.revision}`);
+    if (this.caches.get(cache.key) !== cache) return;
+    const minimumRevision = this.revision;
+    const result = await this.ofrep.evaluateAll(cache.context);
+    if (this.caches.get(cache.key) !== cache) return;
+    if (result.revision < minimumRevision) {
+      throw new Error(`remote revision regressed from ${minimumRevision} to ${result.revision}`);
     }
-    const changed = changedKeys(this.flags, result.flags);
-    const wasStale = this.state.refreshSuccess(SnapshotSource.Remote, true);
-    this.flags = result.flags;
-    this.loaded = true;
-    this.context = clone(context);
-    this.contextKey = serializedContext(this.context);
-    this.revision = result.revision;
-    this.etag = result.etag;
-    if (emitEvents && wasStale) this.events.ready(this.revision);
-    if (emitEvents && changed.length) this.events.changed(changed, this.revision);
+    const baseline = cache.flags ?? previousFlags;
+    const recovering = cache.state.lastErrorOperation === 'refresh' || (!this.state.initialized && !!this.workers);
+    const changed = baseline ? changedKeys(baseline, result.flags) : recovering ? [...result.flags.keys()] : [];
+    const revisionChanged = cache.revision !== result.revision;
+    this.state.refreshSuccess(SnapshotSource.Remote, true);
+    cache.state.initialize();
+    cache.flags = result.flags;
+    cache.revision = result.revision;
+    cache.etag = result.etag;
+    cache.state.refreshSuccess(SnapshotSource.Remote, true);
+    this.state.stale = [...this.caches.values()].some(entry => entry.state.stale);
+    if (result.revision >= this.revision) {
+      this.revision = result.revision;
+      this.etag = result.etag;
+    }
+    this.state.initialize();
+    this.state.clearError('init');
+    this.startWorkers();
+    if (!emitEvents) return;
+    if (recovering) this.events.ready(cache.revision, cache.key);
+    if (changed.length) this.events.changed(changed, cache.revision, cache.key);
+    else if (revisionChanged && !recovering) this.events.syncContext();
   }
 
-  private markRefreshFailure(error: unknown, emitEvents: boolean): void {
-    const hasData = this.loaded;
-    const wasStale = this.state.refreshFailure(error, hasData);
+  private markRefreshFailure(cache: ContextCache, error: unknown, emitEvents: boolean): void {
+    const hasData = !!cache.flags;
+    const wasStale = cache.state.refreshFailure(error, hasData);
+    this.state.refreshFailure(error, hasData);
+    this.state.stale = [...this.caches.values()].some(entry => entry.state.stale);
     this.logger.warn('gfeature remote refresh failed', error);
-    if (emitEvents && hasData && !wasStale) this.events.stale(message(error));
-    else if (emitEvents && !hasData) this.events.error(message(error));
+    if (emitEvents && hasData && !wasStale) this.events.stale(message(error), cache.key);
+    else if (emitEvents && !hasData) this.events.error(message(error), cache.key);
   }
 }
 
 function changedKeys(current: Map<string, RemoteFlag>, next: Map<string, RemoteFlag>): string[] {
-  if (!current.size) return [];
   const changed: string[] = [];
   for (const key of new Set([...current.keys(), ...next.keys()])) {
     if (serialized(current.get(key)) !== serialized(next.get(key))) changed.push(key);
@@ -167,5 +222,3 @@ function changedKeys(current: Map<string, RemoteFlag>, next: Map<string, RemoteF
 function serialized(value: RemoteFlag | undefined): string {
   return value === undefined ? '' : canonicalize(JSON.parse(JSON.stringify(value)) as JsonObject);
 }
-
-function serializedContext(value: JsonObject): string { return canonicalize(value); }

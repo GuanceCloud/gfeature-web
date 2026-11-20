@@ -15,27 +15,26 @@ SDK in your browser entry point or use Beacon Rumable to load it.
 
 ### Install GFeature, OpenFeature, and the Guance RUM SDK
 
-After the first CI release, install the published version with:
+Install the published provider and its browser SDKs:
 
 ```bash
-npm install @cloudcare/gfeature-web@0.1.0-alpha.1 @openfeature/web-sdk@^1.9.0 @cloudcare/browser-rum@3.3.5
+npm install @cloudcare/gfeature-web @openfeature/web-sdk @cloudcare/browser-rum
 ```
 
-To test the Alpha build from this checkout, use the tarball below. From the
+To test the build from this checkout, use the tarball below. From the
 repository root, use Node.js 20.6+ to create its npm package:
 
 ```bash
 npm ci
 npm run build
-npm pack
+pack_dir="$(mktemp -d)"
+npm pack --pack-destination "$pack_dir"
 ```
 
-In your frontend project, replace the tarball path and install the provider
-alongside the OpenFeature and Guance RUM SDKs:
+In the same shell, change to your frontend project and install the generated tarball:
 
 ```bash
-npm install /path/to/cloudcare-gfeature-web-0.1.0-alpha.1.tgz \
-  @openfeature/web-sdk@^1.9.0 @cloudcare/browser-rum@3.3.5
+npm install "$pack_dir"/cloudcare-gfeature-web-*.tgz @openfeature/web-sdk @cloudcare/browser-rum
 ```
 
 ### Initialize RUM and register GFeature
@@ -155,24 +154,115 @@ GFeature provider.
 
 ### What the adapter sends
 
-The adapter keeps the following global RUM context current:
-`gfeature_project`, `gfeature_environment`, `gfeature_mode`,
-`gfeature_provider_state`, `gfeature_revision`, and `gfeature_snapshot_source`.
-Each allowlisted flag emits one `gfeature_flag_exposure` per targeting context,
-revision, flag, and variant. The RUM exposure count reflects those
-deduplicated actions. `client.track()` emits `gfeature_tracking` and copies
-only the keys listed in `trackingAttributeKeys`.
+The adapter writes the following fields to the Guance Web RUM SDK. The six
+provider fields are set on the global RUM context and included in GFeature
+Actions and reported evaluation errors.
+
+| Global RUM field | Meaning |
+| --- | --- |
+| `gfeature_project` | GFeature project |
+| `gfeature_environment` | Flag environment, such as `production` |
+| `gfeature_mode` | `local_snapshot` or `remote_ofrep` |
+| `gfeature_provider_state` | `NOT_READY`, `READY`, `STALE`, or `STOPPING` |
+| `gfeature_revision` | Numeric revision of the loaded configuration |
+| `gfeature_snapshot_source` | `initial`, `cache`, `endpoint`, `remote`, or an empty string before a source is known |
+| `gfeature_flag_<alias>_variant` | Last evaluated variant for a flag in `exposureFlags`. For example, the alias `checkout_v2` produces `gfeature_flag_checkout_v2_variant`. |
+
+**Exposure Action** defaults to `gfeature_flag_exposure`. Set
+`exposureActionName` to customize the Action name.
+
+| Action field | Meaning |
+| --- | --- |
+| `gfeature_flag_key` | Flag key, such as `checkout.v2` |
+| `gfeature_flag_alias` | Alias from `exposureFlags`, such as `checkout_v2` |
+| `gfeature_variant` | Returned variant, such as `on`. A result without a variant clears the flag's assignment and skips the exposure Action. |
+| `gfeature_reason` | OpenFeature evaluation reason, such as `TARGETING_MATCH` or `SPLIT` |
+| `gfeature_rule_id` | Rule ID when the evaluation provides one |
+
+Each allowlisted flag emits one `gfeature_flag_exposure` per targeting key,
+revision, flag, variant, evaluation reason, and rule ID. For example, a default
+control value followed by a `SPLIT` into the control group produces two actions.
+Providers sharing a RUM client share its in-memory history of the last 4,096
+distinct exposures. A page reload starts a new history. Evaluations without
+a targeting key use a shared anonymous subject in that history.
+Filter on `gfeature_reason` and `gfeature_rule_id` to count experiment exposures.
+An exposure is recorded after application validation succeeds. With OpenFeature
+MultiProvider, only the selected result counts as an exposure. When its children
+share a RUM client, one tracking call produces one conversion for the paying
+user when any child enables tracking. A payment uses assignments from the
+paying client's domain, bound provider, and full evaluation context. If two
+children use the same alias within the same project, environment, and revision,
+the payment uses the most recently evaluated variant for that alias. When
+another child sends the RUM action, the action carries the assigning child's
+project, environment, and revision. The SDK payment counter also uses the
+assigning child's project. A single payment invokes the business tracking handler once
+and increments the SDK counter once, including when both children use only OpenTelemetry.
+Local `DEFAULT` and OFREP `STATIC` identify the
+same default assignment for exposure deduplication.
+An exposure served from stale data keeps its original evaluation reason, with
+`gfeature_provider_state=STALE` marking the refresh failure.
+
+**Business Action** defaults to `gfeature_tracking` when the application
+calls `client.track()`. Set `trackingActionName` to customize the name or
+`trackEvents: false` to turn off this RUM Action.
+
+| Action field | Meaning |
+| --- | --- |
+| `gfeature_event_name` | Name passed to `client.track()`, such as `checkout_completed` |
+| `gfeature_event_value` | Numeric value from the event details. Defaults to `0`. |
+| `gfeature_attributes` | Object containing event attributes listed in `trackingAttributeKeys`. Included when at least one matching attribute is present. Guance Browser RUM 3.3.5 serializes this object as a JSON string, for example `{"currency":"USD"}`, in the Action record. |
+| `gfeature_flag_<alias>_variant` | Variant already evaluated for the subject being tracked. The adapter uses `null` to mask any page-level variant with no assignment for that subject. |
 
 The adapter omits the targeting key, full evaluation context, and raw flag
 values. RUM API failures are logged and flag evaluation continues.
 `reportEvaluationErrors` is disabled by default and uses the RUM client's
-`addError` API when enabled. The Provider clears variant context when the
-targeting user or snapshot revision changes. On close, it removes GFeature
-global context when the RUM client supports removal.
+`addError` API when enabled, attaching `gfeature_flag_key` with the six
+provider fields. A failed evaluation clears the affected flag's
+variant for that subject from RUM context. A targeting-key change clears the
+old subject's assignments. A revision change clears all assignments for the
+Provider. On close, the Provider removes GFeature global context when the
+RUM client supports removal.
 
 For browser-resource correlation with backend traces, configure
 [RUM to propagate trace headers to the API](https://docs.guance.com/real-user-monitoring/web/app-access/).
 For backend telemetry, follow the [server SDK setup links](docs/sdk-setup.md#send-telemetry-to-guance).
+
+### OpenTelemetry fields
+
+The browser instrumentation scope is `gfeature-web`. Configure an
+OpenTelemetry meter provider and tracer provider with exporters to collect
+these signals. GFeature uses the registered global providers or the ones
+supplied in `telemetry.meterProvider` and `telemetry.tracerProvider`.
+
+All instruments and spans carry `gfeature.project`, `gfeature.environment`,
+`gfeature.mode`, and `feature_flag.provider.name` (`gfeature`). Setting
+`applicationId` also adds `app_id`. The application sets the OpenTelemetry
+resource attribute `service.name`.
+
+| Operation | Metric | Span or active-span event | Additional metric attributes |
+| --- | --- | --- | --- |
+| Flag evaluation | `gfeature.evaluations` counter, `gfeature.evaluation.duration` histogram (ms) | `gfeature.evaluate` span | Evaluation attributes below |
+| Snapshot refresh | `gfeature.snapshot.refreshes` counter, `gfeature.snapshot.refresh.duration` histogram (ms) | `gfeature.snapshot.refresh` span | `gfeature.outcome` |
+| Center health check | `gfeature.center.health_checks` counter, `gfeature.center.health_check.duration` histogram (ms) | `gfeature.center.health_check` span | `gfeature.outcome` |
+| SSE connection | `gfeature.sse.connections` counter | `gfeature.sse.connect` span | `gfeature.outcome` |
+| SSE event | `gfeature.sse.events` counter | `gfeature.sse.event` event | `gfeature.sse.event_type` |
+| OpenFeature hook | `gfeature.hook.invocations` counter | `gfeature.hook.<stage>` event | `gfeature.hook.stage` (`before`, `after`, `error`, `finally`), `gfeature.flag_key` |
+| Business tracking | `gfeature.tracking.events` counter | `gfeature.track` event | `gfeature.tracking.name`, `gfeature.outcome` |
+
+The evaluation counter, histogram, and span include the flag key
+(`feature_flag.key`, `gfeature.flag_key`), reason (`feature_flag.result.reason`,
+`gfeature.reason`), variant (`feature_flag.result.variant`), outcome
+(`gfeature.outcome`, either `success` or `error`), and error code
+(`gfeature.error_code`, `error.type`). The SDK sends an empty string for an
+absent variant or error code. Snapshot refresh, health check, and SSE
+connection failures set the span error status and record an exception.
+
+In Guance Metrics, select `otel_service` and group `gfeature.evaluations`
+by `feature_flag_result_variant` to count evaluations. In the RUM Action
+explorer, filter `action_name=gfeature_tracking` by `gfeature_event_name`
+and group by `gfeature_flag_<alias>_variant` to attribute payments. The native
+tracking counter records one call with its outcome. The RUM Action carries
+the payment value and the user's assigned variants.
 
 ## Read your first flag
 
@@ -180,7 +270,7 @@ Use this local check to verify flag evaluation against the bundled mock.
 For Guance, follow the [RUM integration](#observability-cloud-rum) above.
 
 Start the [local mock center](docs/sdk-setup.md#start-the-local-mock) in a separate
-terminal. Build the Alpha package from the repository root with Node.js 20.6+
+terminal. Build the package from the repository root with Node.js 20.6+
 and use Python 3 to serve the example:
 
 ```bash
@@ -300,7 +390,11 @@ await provider.updateTrustedSigningKeys({
 The OpenFeature Web SDK evaluates synchronously and uses one static context per
 domain. GFeature therefore calls the OFREP bulk endpoint during initialization,
 polling, SSE refreshes, and `OpenFeature.setContext()`, then resolves from the
-resulting in-memory map:
+in-memory results for that context. Domains bound to the same provider can
+use different contexts concurrently. When binding an additional domain with a
+new context, `setProviderAndWait` waits for its bulk results. A named client
+inheriting the default provider can also use `setContext(domain, context)`
+to load its own results. It continues to follow replacements of the default provider.
 
 ```ts
 import { OpenFeature } from '@openfeature/web-sdk';

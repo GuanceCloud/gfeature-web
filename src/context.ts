@@ -1,3 +1,4 @@
+import { canonicalize } from './jcs.js';
 import { isJsonNumber, isObject, MAX_JSON_GRAPH_NODES, validateContextValue, validateJsonValue } from './schema.js';
 import type { JsonObject } from './types.js';
 
@@ -9,12 +10,19 @@ export function contextObject(context: unknown): JsonObject {
   return normalized as JsonObject;
 }
 
+// Invalid contexts never have a cached assignment. A subsequent valid context
+// must still be able to replace them.
+export function cachedContextKey(context: unknown): string | undefined {
+  try { return canonicalize(contextObject(context)); }
+  catch { return undefined; }
+}
+
 function normalizeContextValue(value: unknown, depth: number, active: WeakSet<object>, work: { remaining: number }): unknown {
   if (depth > 128) throw new Error('evaluation context nesting exceeds depth 128');
   if (work.remaining-- <= 0) throw new Error(`evaluation context exceeds JSON graph work budget ${MAX_JSON_GRAPH_NODES}`);
   if (value instanceof Date) {
     if (!Number.isFinite(value.getTime())) throw new Error('evaluation context contains an invalid date');
-    return value.toISOString();
+    return value.toISOString().replace(/\.000Z$/, 'Z').replace(/(\.\d*?[1-9])0+Z$/, '$1Z');
   }
   if (!Array.isArray(value) && !isObject(value)) return value;
   if (!Array.isArray(value)) {

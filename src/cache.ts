@@ -43,8 +43,8 @@ export class BrowserStorageCache implements SnapshotCache {
   }
 
   forCredentials(endpoint: string, token: string, project: string, environment: string): BrowserStorageCache {
-    const credentialScope = hex(sha256(endpoint + '\0' + token));
-    return new BrowserStorageCache(this.storage, project, environment, this.key + ':dataway:' + credentialScope);
+    const credentialScope = hex(sha256(endpoint.replace(/\/+$/, '') + '\0' + token));
+    return new BrowserStorageCache(this.storage, project, environment, this.key + (token ? ':dataway:' : ':direct:') + credentialScope);
   }
 
   async load(): Promise<SnapshotCacheEntry | undefined> {

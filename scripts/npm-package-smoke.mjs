@@ -11,7 +11,14 @@ try {
   const packed = JSON.parse(execFileSync('npm', [
     'pack', '--json', '--pack-destination', temporary,
   ], { cwd: packageDir, encoding: 'utf8' }));
-  const tarball = join(temporary, packed[0].filename);
+  // npm 10 returns an array; npm 12 keys pack results by package name.
+  const entry = Array.isArray(packed)
+    ? packed.find((item) => item.name === metadata.name)
+    : packed?.[metadata.name];
+  if (typeof entry?.filename !== 'string' || !entry.filename) {
+    throw new Error(`npm pack did not report a tarball filename for ${metadata.name}`);
+  }
+  const tarball = join(temporary, entry.filename);
   const dependencies = { [metadata.name]: `file:${tarball}` };
   for (const name of Object.keys({ ...metadata.dependencies, ...metadata.peerDependencies })) {
     if (metadata.peerDependenciesMeta?.[name]?.optional) continue;

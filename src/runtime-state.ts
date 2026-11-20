@@ -1,5 +1,5 @@
 import type { ResolvedConfig } from './config.js';
-import { ProviderState, SnapshotSource, type Diagnostics } from './types.js';
+import { ProviderState, SnapshotSource, type Diagnostics, type Resolution } from './types.js';
 
 export class RuntimeState {
   initialized = false;
@@ -65,6 +65,14 @@ export class RuntimeState {
     if (!this.stale || !this.lastRefreshAt) return false;
     const age = Date.now() - this.lastRefreshAt.getTime();
     return age < 0 || age > this.config.maxStaleMs;
+  }
+
+  applyFreshness(result: Resolution): void {
+    if (this.stale && !result.errorCode) {
+      result.metadata['gfeature.evaluation_reason'] = result.reason;
+      result.reason = 'STALE';
+    }
+    if (this.loadedAt) result.metadata['gfeature.snapshot_age_ms'] = Math.max(0, Date.now() - this.loadedAt.getTime());
   }
 
   setSseConnected(connected: boolean): void {

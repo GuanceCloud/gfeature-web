@@ -71,8 +71,6 @@ export class SnapshotRuntime implements ProviderRuntime {
     return this.state.stale;
   }
 
-  async onContextChange(_context: JsonObject): Promise<void> {}
-
   async shutdown(): Promise<void> {
     this.closed = true;
     const wasActive = this.state.initialized || this.workers !== undefined;
@@ -105,8 +103,7 @@ export class SnapshotRuntime implements ProviderRuntime {
     if (!this.snapshot) return errorResolution(defaultValue, 'PROVIDER_NOT_READY', 'provider has no usable snapshot');
     if (this.state.maxStaleExceeded()) return errorResolution(defaultValue, 'GENERAL', 'snapshot exceeded max stale duration');
     const result = this.snapshot.evaluate(flagKey, defaultValue, context);
-    if (this.state.stale && !result.errorCode) result.reason = 'STALE';
-    if (this.state.loadedAt) result.metadata['gfeature.snapshot_age_ms'] = Math.max(0, Date.now() - this.state.loadedAt.getTime());
+    this.state.applyFreshness(result);
     return result;
   }
 

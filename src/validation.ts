@@ -1,6 +1,6 @@
 import { decodeBase64 } from './encoding.js';
 import { isJsonNumber, isObject, validateJsonValue } from './schema.js';
-import { parseRfc3339 } from './rfc3339.js';
+import { parseRfc3339Micros } from './rfc3339.js';
 import type { JsonObject } from './types.js';
 import { EVALUATOR_VERSION, SNAPSHOT_SCHEMA_VERSION } from './version.js';
 
@@ -19,7 +19,7 @@ export function validateSnapshot(snapshot: JsonObject): void {
   }
   if (!Number.isSafeInteger(snapshot.revision) || Number(snapshot.revision) < 1) throw new Error('revision must be a positive safe integer');
   if (snapshot.etag !== undefined && (typeof snapshot.etag !== 'string' || /[\r\n]/.test(snapshot.etag))) throw new Error('etag contains a newline');
-  if (snapshot.generatedAt !== undefined && parseDate(snapshot.generatedAt, 'generated at') > Date.now() + 300_000) throw new Error('generated at is too far in the future');
+  if (snapshot.generatedAt !== undefined && parseRfc3339Micros(snapshot.generatedAt, 'generated at') > BigInt(Date.now() + 300_000) * 1_000n) throw new Error('generated at is too far in the future');
   if (isObject(snapshot.integrity) && snapshot.integrity.signature && snapshot.generatedAt === undefined) throw new Error('signed snapshot requires generated at');
   if (!isObject(snapshot.flags) || !Object.keys(snapshot.flags).length) throw new Error('snapshot must contain at least one flag');
   const segments = snapshot.segments ?? {};
@@ -113,8 +113,8 @@ function validateCondition(value: unknown): void {
 function validateTimeWindow(value: unknown): void {
   if (value === undefined) return;
   if (!isObject(value) || (!value.start && !value.end)) throw new Error('time window requires start or end');
-  const start = value.start ? parseDate(value.start, 'time window start') : undefined;
-  const end = value.end ? parseDate(value.end, 'time window end') : undefined;
+  const start = value.start ? parseRfc3339Micros(value.start, 'time window start') : undefined;
+  const end = value.end ? parseRfc3339Micros(value.end, 'time window end') : undefined;
   if (start !== undefined && end !== undefined && start >= end) throw new Error('time window start must be before end');
 }
 
@@ -169,10 +169,6 @@ export function matchesRuntimeType(value: unknown, type: string): boolean {
   if (type === 'number') return typeof value === 'number' && Number.isFinite(value);
   if (type === 'object') return Array.isArray(value) || isObject(value);
   return false;
-}
-
-function parseDate(value: unknown, label: string): number {
-  return parseRfc3339(value, label);
 }
 
 function finiteNumber(value: unknown): value is number { return isJsonNumber(value); }

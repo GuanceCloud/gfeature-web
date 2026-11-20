@@ -112,10 +112,10 @@ export function resolveConfig(input: GFeatureWebConfig): ResolvedConfig {
 
 export function resolveProviderConfig(input: GFeatureWebConfig): ResolvedConfig {
   const config = resolveConfig(input);
-  if (config.clientToken) {
-    if (config.cache instanceof BrowserStorageCache) config.cache = config.cache.forCredentials(config.endpoint, config.clientToken, config.project, config.environment);
-    config.endpoint += '/v1/gfeature';
+  if (config.endpoint && config.cache instanceof BrowserStorageCache) {
+    config.cache = config.cache.forCredentials(config.endpoint, config.clientToken ?? '', config.project, config.environment);
   }
+  if (config.clientToken) config.endpoint += '/v1/gfeature';
   return config;
 }
 

@@ -1,7 +1,11 @@
+import { MultiProvider, OpenFeature, type Client } from '@openfeature/web-sdk';
 import type { EvaluationDetails, FlagValue, Hook, HookContext } from '@openfeature/web-sdk';
+import type { GFeatureWebConfig } from './config.js';
+import { cachedContextKey, contextObject } from './context.js';
+import { canonicalize } from './jcs.js';
 import { hex } from './encoding.js';
 import { sha256 } from './sha256.js';
-import type { Diagnostics, GFeatureLogger, JsonValue, TrackingEvent } from './types.js';
+import type { Diagnostics, GFeatureLogger, JsonObject, JsonValue, TrackingEvent } from './types.js';
 
 const CONTEXT_KEYS = [
   'gfeature_project',
@@ -97,102 +101,366 @@ export function resolveGuanceRumConfig(input: GuanceRumConfig): ResolvedGuanceRu
   };
 }
 
+type GlobalVariant = { owner: symbol; contextId: string; variant: string };
+type Variants = Record<string, string>;
+type VariantField = { key: string; variant: string; order: number };
+type Source = (context?: JsonObject) => Diagnostics;
+export const resolutionSource = new WeakMap<object, Source>();
+type Assignment = Pick<Diagnostics, 'project' | 'environment' | 'revision'> & {
+  fields: Map<string, { source: Source; variant: string; order: number }>;
+};
+type TrackingHandler = GFeatureWebConfig['trackingHandler'];
+type TrackCandidate = {
+  ready: boolean;
+  client?: GuanceRumClient;
+  diagnostics: Diagnostics;
+  source: Source;
+  origin?: { source: Source; diagnostics: Diagnostics; order: number };
+  fields: VariantField[];
+  send: ((source: Diagnostics, variants: Variants) => void) | undefined;
+  handler: TrackingHandler;
+  commit: (handler: TrackingHandler) => Promise<void>;
+};
+
+let evaluationOrder = 0;
+
+function currentAssignment(assignment: Assignment | undefined, context: JsonObject) {
+  let origin: TrackCandidate['origin'];
+  const fields: VariantField[] = [];
+  if (assignment) {
+    for (const [field, { source, variant, order }] of assignment.fields) {
+      const diagnostics = origin?.source === source ? origin.diagnostics : source(context);
+      if (diagnostics.revision !== assignment.revision) continue;
+      fields.push({ key: field, variant, order });
+      if (!origin || order > origin.order) origin = { source, diagnostics, order };
+    }
+  }
+  return { origin, fields };
+}
+
+function variantValues(fields: VariantField[]): Variants {
+  return Object.fromEntries(fields.map(({ key, variant }) => [key, variant]));
+}
+
+function latestAssignment(candidates: TrackCandidate[]): TrackCandidate | undefined {
+  let latest: TrackCandidate | undefined;
+  for (const candidate of candidates) {
+    if (candidate.origin && candidate.origin.order > (latest?.origin?.order ?? 0)) latest = candidate;
+  }
+  return latest;
+}
+
+function finishTrack(candidates: TrackCandidate[]): Promise<void> {
+  const assigned = latestAssignment(candidates);
+  const reporter = assigned?.send ? assigned : candidates.find(candidate => candidate.send);
+  const available = candidates.filter(candidate => candidate.ready);
+  if (!available.length) return candidates[0]!.commit(undefined);
+  const serving = available.filter(candidate => candidate.diagnostics.state === 'READY' || candidate.diagnostics.state === 'STALE');
+  const owner = assigned && serving.find(candidate => candidate.source === assigned.origin?.source);
+  const source = owner ?? [assigned, reporter].find(candidate => candidate && serving.includes(candidate)) ?? serving[0] ?? available[0]!;
+  const clients = new Set(candidates.map(candidate => candidate.client));
+  for (const client of clients) {
+    if (!client) continue;
+    const group = candidates.filter(candidate => candidate.client === client);
+    const winner = latestAssignment(group);
+    const sender = winner?.send ? winner : group.find(candidate => candidate.send);
+    if (!sender?.send) continue;
+    const origin = winner?.origin?.diagnostics ?? (sender.ready ? sender.diagnostics : source.diagnostics);
+    const fields = group.flatMap(candidate => {
+      const data = candidate.origin?.diagnostics;
+      return data?.project === origin.project && data.environment === origin.environment && data.revision === origin.revision
+        ? candidate.fields : [];
+    });
+    // Different children may use the same alias. Its latest evaluation wins.
+    sender.send(origin, variantValues(fields.sort((a, b) => a.order - b.order)));
+  }
+  const handler = source.handler ?? reporter?.handler ?? candidates.find(candidate => candidate.handler)?.handler;
+  return source.commit(handler);
+}
+
+class RumState {
+  readonly globals = new Map<string, GlobalVariant>();
+  readonly contexts = new Map<symbol, Record<string, unknown>>();
+  readonly exposures = new Set<string>();
+}
+
+type Dispatch = { context: object; root: object; candidates: TrackCandidate[]; done: Promise<void>; invalidReported?: boolean };
+let dispatch: Dispatch | undefined;
+
+export function shouldReportInvalidTrack(context: object): boolean {
+  if (dispatch?.context !== context) return true;
+  if (dispatch.invalidReported) return false;
+  dispatch.invalidReported = true;
+  return true;
+}
+
+export function trackCandidate(context: object, candidate: TrackCandidate): Promise<void> {
+  if (dispatch?.context !== context) return finishTrack([candidate]);
+  dispatch.candidates.push(candidate);
+  return dispatch.done;
+}
+// Provider.track receives a fresh context without client metadata. Keep the calling
+// domain for the duration of the synchronous OpenFeature dispatch, including clients
+// created before the provider was registered and clients using the default provider.
+let trackingDomain: string | undefined;
+let observingTrack = false;
+function observeTrackingDomain(): void {
+  if (observingTrack) return;
+  const prototype: Client = Object.getPrototypeOf(OpenFeature.getClient());
+  const track = prototype.track;
+  prototype.track = function (name, details) {
+    const previous = trackingDomain;
+    trackingDomain = this.metadata.domain;
+    try { return track.call(this, name, details); }
+    finally { trackingDomain = previous; }
+  };
+  observingTrack = true;
+}
+
+const rumStates = new WeakMap<GuanceRumClient, RumState>();
+
+// Child hooks see candidate results. The composite finally hook sees the strategy's
+// selected result after application validation, including a fallback on error.
+const compositeMembers = new WeakMap<MultiProvider, Set<GuanceRumBridge>>();
+const resolutionOwners = new WeakMap<object, GuanceRumBridge>();
+
+function assignmentKey(contextId: string, domain: string | undefined): string {
+  return `${contextId}:${domain ?? ''}`;
+}
+
+// A provider can leave a domain and later return with the same metadata.
+function assignmentOwner(domain: string | undefined, metadata: object): object {
+  const binding = OpenFeature['getProviderForClient'](domain);
+  return binding.metadata === metadata ? binding : metadata;
+}
+
+function subjectKey(targetingKey: unknown): string {
+  return typeof targetingKey === 'string' ? hex(sha256(targetingKey)) : 'anonymous';
+}
+
+export function bindComposite(provider: MultiProvider, bridge: GuanceRumBridge | undefined): void {
+  const existing = compositeMembers.get(provider);
+  const members = existing ?? new Set<GuanceRumBridge>();
+  if (bridge) members.add(bridge);
+  if (existing) return;
+  compositeMembers.set(provider, members);
+
+  const finalHook: Hook = {
+    finally(context, details) {
+      // A separately bound inner composite also runs this hook for its candidate.
+      if (context.providerMetadata !== provider.metadata) return;
+      const source = details.errorCode ? undefined : resolutionSource.get(details.flagMetadata);
+      const winner = details.errorCode ? undefined : resolutionOwners.get(details.flagMetadata) ??
+        (source ? [...members].find(member => member.exposureAlias(context.flagKey)) : undefined);
+      for (const member of members) {
+        if (member !== winner) member.clearFlag(context);
+      }
+      if (winner && members.has(winner)) winner.recordExposure(context, details, source);
+      else if (details.errorCode) members.values().next().value?.recordExposure(context, details);
+    },
+  };
+  // The native provider returns a new hook array on every read. Install the
+  // final-result hook on this instance so application clearHooks() is safe.
+  Object.defineProperty(provider, 'hooks', { configurable: true, value: [...provider.hooks, finalHook] });
+  const track = provider.track.bind(provider);
+  provider.track = (name, context, details) => {
+    const parent = dispatch;
+    if (parent?.context === context) return track(name, context, details);
+    let complete!: (result: Promise<void>) => void;
+    const done = new Promise<void>(resolve => { complete = resolve; });
+    const call: Dispatch = { root: provider.metadata, context, candidates: [], done };
+    dispatch = call;
+    try { track(name, context, details); }
+    finally {
+      dispatch = parent;
+      complete(call.candidates.length ? finishTrack(call.candidates) : Promise.resolve());
+    }
+  };
+}
+
 export class GuanceRumBridge {
   readonly hook: Hook;
-  private readonly exposures = new Set<string>();
-  private readonly variantContext = new Map<string, string>();
+  private readonly owner = Symbol();
+  private readonly variantsByContext = new Map<string, WeakMap<object, Assignment>>();
+  private readonly shared: RumState;
   private revision = -1;
 
   constructor(
     private readonly config: ResolvedGuanceRumConfig,
-    private readonly diagnostics: () => Diagnostics,
+    private readonly metadata: object,
+    observeDomain: (domain?: string) => void,
+    private readonly diagnostics: (context?: JsonObject) => Diagnostics,
     private readonly logger: GFeatureLogger,
   ) {
+    observeTrackingDomain();
+    this.shared = rumStates.get(config.client) ?? new RumState();
+    rumStates.set(config.client, this.shared);
     this.hook = {
-      after: (context, details) => this.recordExposure(context, details),
-      error: (context, error) => this.recordEvaluationError(context, error),
+      finally: (context, details) => {
+        observeDomain(context.clientMetadata.domain);
+        if (context.providerMetadata === metadata) {
+          this.recordExposure(context, details);
+          return;
+        }
+        resolutionOwners.set(details.flagMetadata, this);
+      },
     };
   }
 
   syncContext(): void {
     const diagnostics = this.diagnostics();
     this.rollRevision(diagnostics.revision);
-    for (const [key, value] of Object.entries(commonContext(diagnostics))) {
+    const context = commonContext(diagnostics);
+    this.shared.contexts.delete(this.owner);
+    this.shared.contexts.set(this.owner, context);
+    this.writeContext(context);
+  }
+
+  exposureAlias(flagKey: string): string | undefined {
+    return this.config.exposureFlags[flagKey];
+  }
+
+  private writeContext(context: Record<string, unknown>): void {
+    for (const [key, value] of Object.entries(context)) {
       this.call('set global context', () => this.config.client.setGlobalContextProperty(key, value));
     }
   }
 
-  resetExposures(): void {
-    this.exposures.clear();
-    this.clearVariantContext();
+  clearContext(contextKey: string, stillActive: boolean, inactiveDomains?: readonly (string | undefined)[]): void {
+    const contextId = hex(sha256(contextKey));
+    if (inactiveDomains) {
+      for (const domain of inactiveDomains) this.variantsByContext.delete(assignmentKey(contextId, domain));
+    } else if (!stillActive) {
+      for (const key of this.variantsByContext.keys()) {
+        if (key.startsWith(contextId + ':')) this.variantsByContext.delete(key);
+      }
+    }
+    for (const [key, global] of this.shared.globals) {
+      if (global.contextId === contextId) this.clearGlobal(key);
+    }
   }
 
-  track(event: TrackingEvent): void {
-    if (!this.config.trackEvents) return;
-    const diagnostics = this.diagnostics();
+  track(callContext: object, event: TrackingEvent, commit: TrackCandidate['commit'], handler: TrackingHandler, ready: boolean): Promise<void> {
+    const diagnostics = this.diagnostics(event.context);
+    const call = dispatch?.context === callContext ? dispatch : undefined;
+    const contextId = hex(sha256(canonicalize(event.context)));
+    const assignment = this.variantsByContext.get(assignmentKey(contextId, trackingDomain))?.get(assignmentOwner(trackingDomain, call?.root ?? this.metadata));
+    const { origin, fields } = currentAssignment(assignment, event.context);
     const selected: Record<string, JsonValue> = Object.create(null) as Record<string, JsonValue>;
     for (const key of this.config.trackingAttributeKeys) {
       if (Object.hasOwn(event.attributes, key)) selected[key] = event.attributes[key]!;
     }
-    const context: Record<string, unknown> = {
-      ...commonContext(diagnostics),
-      gfeature_event_name: event.name,
-      gfeature_event_value: event.value,
+    const send = (source: Diagnostics, assigned: Variants) => {
+      this.call('add tracking action', () => this.config.client.addAction(this.config.trackingActionName, {
+        ...commonContext(source), ...this.maskGlobals(), ...assigned,
+        gfeature_event_name: event.name,
+        gfeature_event_value: event.value,
+        ...(Object.keys(selected).length ? { gfeature_attributes: selected } : {}),
+      }));
     };
-    if (Object.keys(selected).length) context.gfeature_attributes = selected;
-    this.call('add tracking action', () => this.config.client.addAction(this.config.trackingActionName, context));
+    return trackCandidate(callContext, { ready, source: this.diagnostics, client: this.config.client, diagnostics, ...(origin ? { origin } : {}), fields,
+      send: this.config.trackEvents ? send : undefined, handler, commit });
   }
 
   close(): void {
+    this.variantsByContext.clear();
+    for (const key of this.shared.globals.keys()) this.clearGlobal(key);
+    const contexts = this.shared.contexts;
+    const lastOwner = [...contexts.keys()].at(-1);
+    if (!contexts.delete(this.owner) || lastOwner !== this.owner) return;
+    const previous = [...contexts.values()].at(-1);
+    if (previous) { this.writeContext(previous); return; }
     const remove = this.config.client.removeGlobalContextProperty;
     if (remove) {
-      for (const key of [...CONTEXT_KEYS, ...this.variantContext.keys()]) {
+      for (const key of CONTEXT_KEYS) {
         this.call('remove global context', () => remove.call(this.config.client, key));
       }
     }
-    this.exposures.clear();
-    this.variantContext.clear();
   }
 
-  private recordExposure(context: HookContext, details: EvaluationDetails<FlagValue>): void {
-    const alias = Object.hasOwn(this.config.exposureFlags, context.flagKey)
-      ? this.config.exposureFlags[context.flagKey]
-      : undefined;
-    if (!alias) return;
-    const diagnostics = this.diagnostics();
-    this.rollRevision(diagnostics.revision);
-    const variant = details.variant ?? 'unknown';
-    const targetingKey = context.context.targetingKey;
-    const subject = typeof targetingKey === 'string' ? hex(sha256(targetingKey)) : 'anonymous';
-    const id = `${subject}\u0000${diagnostics.revision}\u0000${context.flagKey}\u0000${variant}`;
-    const contextKey = `gfeature_flag_${alias}_variant`;
-    if (this.variantContext.get(contextKey) !== variant) {
-      const stored = this.call('set flag context', () => this.config.client.setGlobalContextProperty(contextKey, variant));
-      if (stored) this.variantContext.set(contextKey, variant);
+  recordExposure(context: HookContext, details: EvaluationDetails<FlagValue>, source = this.diagnostics): void {
+    if (details.errorCode) {
+      this.recordEvaluationError(context, details.errorMessage ?? details.errorCode);
+      return;
     }
-    if (this.exposures.has(id)) return;
+    const alias = this.exposureAlias(context.flagKey);
+    if (!alias) return;
+    const evaluationContext = contextObject(context.context);
+    const diagnostics = source(evaluationContext);
+    this.rollRevision(this.diagnostics().revision);
+    const variant = details.variant;
+    if (variant === undefined) { this.clearFlag(context); return; }
+    const serialized = cachedContextKey(context.context);
+    if (serialized === undefined) return;
+    const contextId = hex(sha256(serialized));
+    const subject = subjectKey(context.context.targetingKey);
+    const evaluationReason = details.flagMetadata?.['gfeature.evaluation_reason'];
+    const reason = details.reason === 'STALE' && typeof evaluationReason === 'string' ? evaluationReason : (details.reason ?? '');
+    const rule = details.flagMetadata?.['gfeature.rule_id'];
+    const mayHaveRule = reason === 'TARGETING_MATCH' || reason === 'SPLIT' || (diagnostics.mode === 'remote_ofrep' && reason !== 'STATIC');
+    const ruleId = mayHaveRule && typeof rule === 'string' ? rule : undefined;
+    const resultRevision = details.flagMetadata['gfeature.snapshot_revision'];
+    const revision = typeof resultRevision === 'number' ? resultRevision : diagnostics.revision;
+    const exposures = this.shared.exposures;
+    // The center exposes local DEFAULT as OFREP STATIC and failed prerequisites as TARGETING_MATCH.
+    let outcome = reason;
+    if (diagnostics.mode === 'remote_ofrep') {
+      if (reason === 'STATIC') outcome = 'DEFAULT';
+      if (reason === 'TARGETING_MATCH' && details.flagMetadata['gfeature.prerequisite_flag']) outcome = 'PREREQUISITE_FAILED';
+    }
+    const id = JSON.stringify([diagnostics.project, diagnostics.environment, subject, revision, context.flagKey, variant, outcome, ruleId]);
+    const contextKey = `gfeature_flag_${alias}_variant`;
+    const scopeKey = assignmentKey(contextId, context.clientMetadata.domain);
+    let scopes = this.variantsByContext.get(scopeKey);
+    if (!scopes) {
+      if (this.variantsByContext.size >= MAX_EXPOSURES) this.variantsByContext.delete(this.variantsByContext.keys().next().value!);
+      scopes = new WeakMap();
+      this.variantsByContext.set(scopeKey, scopes);
+    }
+    const owner = assignmentOwner(context.clientMetadata.domain, context.providerMetadata);
+    let assignment = scopes.get(owner);
+    if (assignment?.revision !== revision || assignment.project !== diagnostics.project || assignment.environment !== diagnostics.environment) {
+      assignment = { project: diagnostics.project, environment: diagnostics.environment, revision, fields: new Map() };
+      scopes.set(owner, assignment);
+    }
+    // The last evaluated, still-current assignment owns the payment callback and metrics.
+    assignment.fields.set(contextKey, { source, variant, order: ++evaluationOrder });
+    const global = this.shared.globals.get(contextKey);
+    if (global?.owner !== this.owner || global.contextId !== contextId || global.variant !== variant) {
+      const stored = this.call('set flag context', () => this.config.client.setGlobalContextProperty(contextKey, variant));
+      if (stored) this.shared.globals.set(contextKey, { owner: this.owner, contextId, variant });
+    }
+    if (exposures.has(id)) return;
 
+    const { fields } = currentAssignment(assignment, evaluationContext);
     const sent = this.call('add exposure action', () => this.config.client.addAction(this.config.exposureActionName, {
       ...commonContext(diagnostics),
+      ...this.maskGlobals(), ...variantValues(fields),
+      gfeature_revision: revision,
       gfeature_flag_key: context.flagKey,
       gfeature_flag_alias: alias,
       gfeature_variant: variant,
-      gfeature_reason: details.reason ?? '',
+      gfeature_reason: reason,
+      ...(ruleId !== undefined ? { gfeature_rule_id: ruleId } : {}),
     }));
     if (sent) {
-      if (this.exposures.size >= MAX_EXPOSURES) {
-        const oldest = this.exposures.values().next().value as string | undefined;
-        if (oldest) this.exposures.delete(oldest);
+      if (exposures.size >= MAX_EXPOSURES) {
+        const oldest = exposures.values().next().value as string | undefined;
+        if (oldest) exposures.delete(oldest);
       }
-      this.exposures.add(id);
+      exposures.add(id);
     }
   }
 
   private recordEvaluationError(context: HookContext, error: unknown): void {
+    this.clearFlag(context);
     const addError = this.config.client.addError;
     if (!this.config.reportEvaluationErrors || !addError) return;
+    let evaluationContext: JsonObject | undefined;
+    try { evaluationContext = contextObject(context.context); }
+    catch { /* Invalid contexts have no remote cache entry. */ }
     this.call('add evaluation error', () => addError.call(this.config.client, asError(error), {
-      ...commonContext(this.diagnostics()),
+      ...commonContext(this.diagnostics(evaluationContext)),
       gfeature_flag_key: context.flagKey,
     }));
   }
@@ -200,18 +468,31 @@ export class GuanceRumBridge {
   private rollRevision(revision: number): void {
     if (this.revision === revision) return;
     this.revision = revision;
-    this.exposures.clear();
-    this.clearVariantContext();
+    for (const key of this.shared.globals.keys()) this.clearGlobal(key);
   }
 
-  private clearVariantContext(): void {
+  clearFlag(context: HookContext): void {
+    const alias = this.exposureAlias(context.flagKey);
+    if (!alias) return;
+    const serialized = cachedContextKey(context.context);
+    if (serialized === undefined) return;
+    const contextId = hex(sha256(serialized));
+    const key = `gfeature_flag_${alias}_variant`;
+    this.variantsByContext.get(assignmentKey(contextId, context.clientMetadata.domain))?.get(assignmentOwner(context.clientMetadata.domain, context.providerMetadata))?.fields.delete(key);
+    if (this.shared.globals.get(key)?.contextId === contextId) this.clearGlobal(key);
+  }
+
+  private maskGlobals(): Record<string, null> {
+    return Object.fromEntries(Array.from(this.shared.globals.keys(), key => [key, null]));
+  }
+
+  private clearGlobal(key: string): void {
+    if (this.shared.globals.get(key)?.owner !== this.owner) return;
     const remove = this.config.client.removeGlobalContextProperty;
-    for (const key of [...this.variantContext.keys()]) {
-      const cleared = remove
-        ? this.call('remove stale flag context', () => remove.call(this.config.client, key))
-        : this.call('reset stale flag context', () => this.config.client.setGlobalContextProperty(key, 'unknown'));
-      if (cleared) this.variantContext.delete(key);
-    }
+    const cleared = remove
+      ? this.call('remove stale flag context', () => remove.call(this.config.client, key))
+      : this.call('reset stale flag context', () => this.config.client.setGlobalContextProperty(key, null));
+    if (cleared) this.shared.globals.delete(key);
   }
 
   private call(operation: string, callback: () => void): boolean {

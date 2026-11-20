@@ -1,3 +1,4 @@
+import type { MeterProvider } from '@opentelemetry/api';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -111,6 +112,10 @@ test('evaluation context normalizes OpenFeature datetime values', () => {
   const createdAt = new Date('2026-07-01T02:03:04.005Z');
   assert.deepEqual(contextObject({ createdAt, nested: [createdAt] }), {
     createdAt: createdAt.toISOString(), nested: [createdAt.toISOString()],
+  });
+  const literal = '2026-01-01T08:00:00.120+08:00';
+  assert.deepEqual(contextObject({ whole: new Date('2026-01-01T00:00:00Z'), fraction: new Date(literal), literal }), {
+    whole: '2026-01-01T00:00:00Z', fraction: '2026-01-01T00:00:00.12Z', literal,
   });
   assert.throws(() => contextObject({ createdAt: new Date(Number.NaN) }), /invalid date/);
 });
@@ -238,6 +243,8 @@ test('remote mode bulk-loads each static context and keeps evaluation synchronou
     assert.equal(client.getStringValue('welcome', 'fallback'), 'hello-alice');
     const codeDefault = client.getStringDetails('code-default', 'fallback');
     assert.equal(codeDefault.value, 'fallback');
+    const missing = client.getStringDetails('missing-value', 'fallback');
+    assert.deepEqual([missing.value, missing.variant, missing.errorCode], ['fallback', undefined, 'PARSE_ERROR']);
     assert.equal(codeDefault.reason, 'DEFAULT');
     assert.equal(codeDefault.errorCode, undefined);
     await OpenFeature.setContext({ targetingKey: 'bob' });
@@ -435,6 +442,7 @@ class RemoteTransport implements HttpTransport {
       flags: [
         { key: 'welcome', value: `hello-${key}`, variant: key, reason: 'TARGETING_MATCH', metadata: { audience: key } },
         { key: 'code-default', reason: 'DEFAULT' },
+        { key: 'missing-value', reason: 'SPLIT', variant: 'B' },
       ],
       metadata: { ...(this.revision === undefined ? {} : { revision: this.revision }), etag: 'snapshot-7' },
     }, 200, { etag: 'snapshot-7' });
@@ -516,4 +524,127 @@ test('DataWay fetches the configured project and environment after public config
   } finally {
     await provider.onClose();
   }
+});
+
+for (const delayed of ['health', 'bulk', 'failed bulk']) {
+  test(`remote initialization uses a login received during ${delayed}`, async () => {
+    const bulk = new RemoteTransport();
+    let started!: () => void;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { started = resolve; });
+    const resume = new Promise<void>((resolve) => { release = resolve; });
+    const provider = new GFeatureWebProvider({
+      endpoint: 'https://flags.example.test', project: 'demo', environment: 'web',
+      mode: Mode.RemoteOfrep, disableSse: true, telemetry: { disabled: true },
+      transport: { async fetch(url, init) {
+        const response = await bulk.fetch(url, init);
+        if (delayed === 'health' ? url.endsWith('/healthz') : String(init.body).includes('guest')) {
+          started();
+          await resume;
+          if (delayed === 'failed bulk') return new Response(null, { status: 503 });
+        }
+        return response;
+      } },
+    });
+    await OpenFeature.setContext({ targetingKey: 'guest' });
+    const initialized = OpenFeature.setProviderAndWait(provider);
+    try {
+      await blocked;
+      const login = OpenFeature.setContext({ targetingKey: 'member' });
+      release();
+      await Promise.all([initialized, login]);
+      assert.equal(OpenFeature.getClient().getStringValue('welcome', 'fallback'), 'hello-member');
+      await provider.refresh();
+      assert.deepEqual(bulk.targetingKeys, delayed === 'health' ? ['member', 'member'] : ['guest', 'member', 'member']);
+    } finally { release(); await OpenFeature.close(); }
+  });
+}
+
+test('the first flag added to an initialized empty remote environment emits a change', async () => {
+  let revision = 1;
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test', project: 'demo', environment: 'web',
+    mode: Mode.RemoteOfrep, disableSse: true, disableRemoteHealthCheck: true,
+    transport: { async fetch() { return json({ metadata: { revision }, flags: revision === 1 ? [] : [
+      { key: 'checkout', reason: 'SPLIT', variant: 'B', value: true },
+    ] }); } },
+  });
+  const changes: EventDetails[] = [];
+  provider.events.addHandler(ProviderEvents.ConfigurationChanged, (event) => { if (event) changes.push(event); });
+  try {
+    await provider.initialize({ targetingKey: 'member' });
+    revision++;
+    await provider.refresh();
+    await provider.refresh();
+    assert.deepEqual(changes.map((event) => event.flagsChanged), [['checkout']]);
+  } finally { await provider.onClose(); }
+});
+
+test('close drains accepted tracking events including an asynchronous handler', async () => {
+  const vectors = JSON.parse(await readFile(new URL('testdata/evaluator-v1/vectors.json', ROOT), 'utf8')) as JsonObject;
+  const initialSnapshot = vectors.snapshot as JsonObject;
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  const completed: string[] = [];
+  const provider = new GFeatureWebProvider({
+    project: 'conformance', environment: 'test', initialSnapshot,
+    trackingHandler: async ({ name }) => { await wait; completed.push(name); },
+    telemetry: { disabled: true },
+  });
+  await OpenFeature.setProviderAndWait(provider);
+  let closed = false;
+  OpenFeature.getClient().track('order_paid');
+  const closing = OpenFeature.close().then(() => { closed = true; });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(closed, false);
+  } finally { release(); await closing; }
+  assert.deepEqual(completed, ['order_paid']);
+});
+
+test('a remote result with the wrong type records a failed evaluation', async () => {
+  const measurements: Record<string, unknown>[] = [];
+  const meterProvider = { getMeter: () => ({
+    createCounter: (name: string) => ({ add(_count: number, attributes: Record<string, unknown>) {
+      if (name === 'gfeature.evaluations') measurements.push(attributes);
+    } }),
+    createHistogram: () => ({ record() {} }),
+  }) } as unknown as MeterProvider;
+  const result = { key: 'checkout', value: 'blue', variant: 'B', reason: 'SPLIT' };
+  const provider = new GFeatureWebProvider({
+    project: 'demo', environment: 'web', endpoint: 'https://flags.example.test', mode: Mode.RemoteOfrep,
+    disableRemoteHealthCheck: true, disableSse: true, telemetry: { meterProvider },
+    transport: { async fetch() { return Response.json({ flags: [result], metadata: { revision: 1 } }); } },
+  });
+  const context = { targetingKey: 'user-7' };
+  try {
+    await provider.initialize(context);
+    const evaluation = await provider.resolveBooleanEvaluation('checkout', false, context, logger);
+    assert.equal(evaluation.errorCode, 'TYPE_MISMATCH');
+    assert.deepEqual(measurements.map((m) => [m['gfeature.outcome'], m['gfeature.error_code'], m['feature_flag.result.variant']]), [
+      ['error', 'TYPE_MISMATCH', ''],
+    ]);
+  } finally { await provider.onClose(); }
+});
+
+test('shared remote provider keeps and refreshes active domain caches independently', async () => {
+  const transport = new RemoteTransport();
+  const provider = new GFeatureWebProvider({ endpoint: 'https://flags.test', project: 'demo', environment: 'web',
+    mode: Mode.RemoteOfrep, transport, disableRemoteHealthCheck: true, disableSse: true, refreshIntervalMs: 3_600_000 });
+  try {
+    await OpenFeature.setContext({ targetingKey: 'initial' });
+    await OpenFeature.setProviderAndWait('one', provider);
+    await OpenFeature.setProviderAndWait('two', provider);
+    await OpenFeature.setContext('one', { targetingKey: 'alice' });
+    await OpenFeature.setContext('two', { targetingKey: 'bob' });
+    const a = OpenFeature.getClient('one'), b = OpenFeature.getClient('two');
+    assert.equal(a.getStringDetails('welcome', '').variant, 'alice');
+    assert.equal(b.getStringDetails('welcome', '').variant, 'bob');
+    transport.targetingKeys.length = 0;
+    await provider.refresh();
+    assert.deepEqual(transport.targetingKeys.sort(), ['alice', 'bob']);
+    await OpenFeature.setContext('one', { targetingKey: 'bob' });
+    await OpenFeature.setContext('two', { targetingKey: 'next' });
+    assert.equal(a.getStringDetails('welcome', '').variant, 'bob');
+  } finally { await OpenFeature.close(); }
 });

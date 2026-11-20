@@ -1,5 +1,7 @@
 import {
   ErrorCode,
+  MultiProvider,
+  OpenFeature,
   OpenFeatureEventEmitter,
   ProviderEvents,
   type EvaluationContext,
@@ -10,10 +12,12 @@ import {
   type ResolutionDetails,
   type TrackingEventDetails,
 } from '@openfeature/web-sdk';
+import { observeBindings, enableContextFailover, hasMember, scopeEvent } from './bindings.js';
 import type { GFeatureWebConfig } from './config.js';
 import { resolveProviderConfig } from './config.js';
-import { contextObject } from './context.js';
-import { GuanceRumBridge } from './guance-rum.js';
+import { cachedContextKey, contextObject } from './context.js';
+import { bindComposite, GuanceRumBridge, resolutionSource, shouldReportInvalidTrack, trackCandidate } from './guance-rum.js';
+import { matchesRuntimeType } from './validation.js';
 import { errorResolution } from './resolution.js';
 import { RemoteRuntime } from './remote-runtime.js';
 import type { ProviderRuntime, RuntimeEvents } from './runtime-contract.js';
@@ -39,32 +43,59 @@ export class GFeatureWebProvider implements Provider {
   private readonly telemetry: Telemetry;
   private readonly guanceRum: GuanceRumBridge | undefined;
   private readonly runtime: ProviderRuntime;
+  private readonly domains = new Set<string | undefined>();
   private initializing: Promise<void> | undefined;
+  private readonly pendingTracks = new Set<Promise<void>>();
   private readonly healthChecks = new Set<Promise<void>>();
 
   constructor(config: GFeatureWebConfig) {
     this.config = resolveProviderConfig(config);
     this.telemetry = new Telemetry(this.config);
     this.guanceRum = this.config.guanceRum
-      ? new GuanceRumBridge(this.config.guanceRum, () => this.runtime.diagnostics(), this.config.logger)
+      ? new GuanceRumBridge(this.config.guanceRum, this.metadata, domain => this.domains.add(domain), this.sourceDiagnostics, this.config.logger)
       : undefined;
     this.hooks = [
       ...(this.telemetry.enabled ? [new TelemetryHook(this.telemetry)] : []),
       ...(this.guanceRum ? [this.guanceRum.hook] : []),
     ];
     const events: RuntimeEvents = {
-      stale: (eventMessage) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.Stale, { message: eventMessage }); },
-      ready: (revision) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.Ready, { message: 'gfeature refresh recovered', metadata: { revision } }); },
-      changed: (flagsChanged, revision) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.ConfigurationChanged, { flagsChanged, message: 'gfeature configuration changed', metadata: { revision } }); },
-      error: (eventMessage) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.Error, { message: eventMessage }); },
+      syncContext: () => this.guanceRum?.syncContext(),
+      stale: (eventMessage, key) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.Stale, scopeEvent({ message: eventMessage }, key)); },
+      ready: (revision, key) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.Ready, scopeEvent({ message: 'gfeature refresh recovered', metadata: { revision } }, key)); },
+      changed: (flagsChanged, revision, key) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.ConfigurationChanged, scopeEvent({ flagsChanged, message: 'gfeature configuration changed', metadata: { revision } }, key)); },
+      error: (eventMessage, key) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.Error, scopeEvent({ message: eventMessage }, key)); },
     };
     this.runtime = this.config.mode === Mode.RemoteOfrep
       ? new RemoteRuntime(this.config, this.telemetry, events)
       : new SnapshotRuntime(this.config, this.telemetry, events);
+    observeBindings(this, (domain, root) => {
+      this.domains.add(domain);
+      if (root instanceof MultiProvider) {
+        bindComposite(root, this.guanceRum);
+        if (this.runtime instanceof RemoteRuntime) enableContextFailover(root);
+      }
+      return context => {
+        const key = cachedContextKey(context);
+        if (key === undefined) return;
+        const current = OpenFeature.getProvider(domain);
+        const stillBound = current === this || this.isCompositeMember(current);
+        if (!stillBound) this.domains.delete(domain);
+        if (current === root && cachedContextKey(OpenFeature.getContext(domain)) === key) return;
+        const active = [...this.domains].some(name => cachedContextKey(OpenFeature.getContext(name)) === key &&
+          (OpenFeature.getProvider(name) === this || this.isCompositeMember(OpenFeature.getProvider(name))));
+        this.guanceRum?.clearContext(key, active, [domain]);
+        if (!active && this.runtime instanceof RemoteRuntime) this.runtime.releaseContext(key);
+      };
+    });
+  }
+
+  private isCompositeMember(provider: Provider): provider is MultiProvider {
+    return provider instanceof MultiProvider && hasMember(provider, this);
   }
 
   async initialize(context?: EvaluationContext): Promise<void> {
     if (this.runtime.isClosed()) throw new Error('provider is shut down');
+    if (this.runtime instanceof RemoteRuntime) return this.initializeOnce(context);
     if (this.runtime.readyForEvaluation()) return;
     if (this.initializing) return this.initializing;
     const operation = this.initializeOnce(context);
@@ -76,11 +107,13 @@ export class GFeatureWebProvider implements Provider {
   private async initializeOnce(context?: EvaluationContext): Promise<void> {
     try {
       const normalized = contextObject(context ?? {});
-      if (this.config.mode === Mode.RemoteOfrep && !this.config.disableRemoteHealthCheck) await this.checkHealth();
       await this.runtime.initialize(normalized);
       this.runtime.clearError('init');
       this.guanceRum?.syncContext();
     } catch (error) {
+      if (this.runtime instanceof RemoteRuntime && [...this.domains].some(domain => this.isCompositeMember(OpenFeature.getProvider(domain)))) {
+        this.runtime.startWorkers();
+      }
       this.runtime.recordError('init', error);
       this.guanceRum?.syncContext();
       throw error;
@@ -88,47 +121,52 @@ export class GFeatureWebProvider implements Provider {
   }
 
   async onContextChange(oldContext: EvaluationContext, newContext: EvaluationContext): Promise<void> {
-    if (oldContext.targetingKey !== newContext.targetingKey) this.guanceRum?.resetExposures();
-    if (this.config.mode === Mode.RemoteOfrep) await this.runtime.onContextChange(contextObject(newContext));
+    if (this.initializing) await this.initializing;
+    if (!this.guanceRum && this.config.mode !== Mode.RemoteOfrep) return;
+    const previous = cachedContextKey(oldContext);
+    const inactive = [...this.domains].filter(domain => {
+      const provider = OpenFeature.getProvider(domain);
+      return (provider !== this && !this.isCompositeMember(provider))
+        || cachedContextKey(OpenFeature.getContext(domain)) !== previous;
+    });
+    const stillActive = previous !== undefined && inactive.length < this.domains.size;
+    if (previous !== undefined && cachedContextKey(newContext) !== previous) {
+      this.guanceRum?.clearContext(previous, stillActive, inactive);
+    }
+    if (this.runtime instanceof RemoteRuntime) {
+      await this.runtime.onContextChange(contextObject(newContext), previous, stillActive);
+    }
   }
 
   async onClose(): Promise<void> {
+    this.domains.clear();
     const closing = this.runtime.shutdown();
     await Promise.allSettled([
       ...(this.initializing ? [this.initializing] : []),
       ...this.healthChecks,
+      ...this.pendingTracks,
     ]);
     try { await closing; }
     finally { this.guanceRum?.close(); }
   }
 
   resolveBooleanEvaluation(flagKey: string, defaultValue: boolean, context: EvaluationContext, _logger: Logger): ResolutionDetails<boolean> {
-    return this.resolveTyped(flagKey, defaultValue, context, (value): value is boolean => typeof value === 'boolean', 'boolean');
+    return this.resolveTyped(flagKey, defaultValue, context, 'boolean');
   }
 
   resolveStringEvaluation(flagKey: string, defaultValue: string, context: EvaluationContext, _logger: Logger): ResolutionDetails<string> {
-    return this.resolveTyped(flagKey, defaultValue, context, (value): value is string => typeof value === 'string', 'string');
+    return this.resolveTyped(flagKey, defaultValue, context, 'string');
   }
 
   resolveNumberEvaluation(flagKey: string, defaultValue: number, context: EvaluationContext, _logger: Logger): ResolutionDetails<number> {
-    return this.resolveTyped(flagKey, defaultValue, context, (value): value is number => typeof value === 'number' && Number.isFinite(value), 'number');
+    return this.resolveTyped(flagKey, defaultValue, context, 'number');
   }
 
   resolveObjectEvaluation<T extends OpenFeatureJsonValue>(flagKey: string, defaultValue: T, context: EvaluationContext, _logger: Logger): ResolutionDetails<T> {
-    const result = this.resolve(flagKey, defaultValue as JsonValue, context);
-    if ((typeof result.value !== 'object' || result.value === null) && !result.errorCode) {
-      return details(errorResolution(defaultValue as JsonValue, 'TYPE_MISMATCH', 'resolved value is not an object')) as ResolutionDetails<T>;
-    }
-    return details(result) as ResolutionDetails<T>;
+    return this.resolveTyped(flagKey, defaultValue as JsonValue, context, 'object') as ResolutionDetails<T>;
   }
 
   track(trackingEventName: string, context: EvaluationContext, trackingEventDetails: TrackingEventDetails): void {
-    if (!this.runtime.readyForEvaluation()) {
-      const error = new Error('provider is not initialized');
-      this.runtime.recordError('track', error);
-      this.telemetry.recordTracking(trackingEventName, error);
-      return;
-    }
     let event: TrackingEvent;
     try {
       const normalizedContext = contextObject(context);
@@ -143,17 +181,27 @@ export class GFeatureWebProvider implements Provider {
       };
     } catch (error) {
       this.runtime.recordError('track', error);
-      this.telemetry.recordTracking(trackingEventName, error);
+      if (this.telemetry.enabled && shouldReportInvalidTrack(context)) this.telemetry.recordTracking(trackingEventName, error);
       return;
     }
-    void Promise.resolve().then(() => {
-      if (!this.runtime.readyForEvaluation()) throw new Error('provider is not initialized');
-      this.guanceRum?.track(event);
-      return this.config.trackingHandler?.(event);
-    }).then(
-      () => { this.runtime.clearError('track'); this.telemetry.recordTracking(trackingEventName); },
-      (error) => { this.runtime.recordError('track', error); this.telemetry.recordTracking(trackingEventName, error); },
-    );
+    const commit = (handler = this.config.trackingHandler) => {
+      const failure = (error: unknown) => {
+        this.runtime.recordError('track', error);
+        this.telemetry.recordTracking(trackingEventName, error);
+      };
+      if (!this.runtime.readyForEvaluation()) {
+        failure(new Error('provider is not initialized'));
+        return Promise.resolve();
+      }
+      return Promise.resolve().then(() => handler?.(event)).then(
+        () => { this.runtime.clearError('track'); this.telemetry.recordTracking(trackingEventName); }, failure,
+      );
+    };
+    const ready = this.runtime.readyForEvaluation();
+    const operation = (this.guanceRum?.track(context, event, commit, this.config.trackingHandler, ready) ??
+      trackCandidate(context, { ready, source: this.sourceDiagnostics, diagnostics: this.runtime.diagnostics(event.context), fields: [], send: undefined, handler: this.config.trackingHandler, commit }))
+      .finally(() => this.pendingTracks.delete(operation));
+    this.pendingTracks.add(operation);
   }
 
   async refresh(): Promise<void> { await this.runtime.refresh(); }
@@ -168,12 +216,10 @@ export class GFeatureWebProvider implements Provider {
   }
 
   private async checkHealthOnce(): Promise<void> {
+    if (this.runtime instanceof RemoteRuntime) return this.runtime.checkHealth();
     try {
-      if (this.runtime instanceof RemoteRuntime) await this.runtime.ofrep.checkHealth();
-      else {
-        const response = await this.telemetry.operation('gfeature.center.health_check', () => this.runtime.transport.request('GET', `${this.config.endpoint}/healthz`));
-        if (response.status < 200 || response.status >= 300) throw new Error(`health endpoint returned HTTP ${response.status}`);
-      }
+      const response = await this.telemetry.operation('gfeature.center.health_check', () => this.runtime.transport.request('GET', `${this.config.endpoint}/healthz`));
+      if (response.status < 200 || response.status >= 300) throw new Error(`health endpoint returned HTTP ${response.status}`);
       this.runtime.clearError('health');
     } catch (error) {
       this.runtime.recordError('health', error);
@@ -188,18 +234,22 @@ export class GFeatureWebProvider implements Provider {
     await this.runtime.updateTrustedSigningKeys(keys);
   }
 
-  private resolveTyped<T extends boolean | number | string>(flagKey: string, defaultValue: T, context: EvaluationContext, predicate: (value: JsonValue) => value is T, label: string): ResolutionDetails<T> {
-    const result = this.resolve(flagKey, defaultValue, context);
-    if (!predicate(result.value) && !result.errorCode) return details(errorResolution(defaultValue, 'TYPE_MISMATCH', `resolved value is not ${label}`));
-    return details(result as Resolution<T>);
+  private resolveTyped<T extends JsonValue>(flagKey: string, defaultValue: T, context: EvaluationContext, type: string): ResolutionDetails<T> {
+    const resolved = details(this.telemetry.evaluation(flagKey, () => {
+      let normalized: JsonObject;
+      try { normalized = contextObject(context); }
+      catch (error) { return errorResolution(defaultValue, 'INVALID_CONTEXT', message(error)); }
+      const result = this.runtime.evaluate(flagKey, defaultValue, normalized);
+      if (!result.errorCode && !matchesRuntimeType(result.value, type)) {
+        return errorResolution(defaultValue, 'TYPE_MISMATCH', `resolved value is not ${type}`);
+      }
+      return result;
+    }));
+    if (!this.guanceRum && resolved.flagMetadata) resolutionSource.set(resolved.flagMetadata, this.sourceDiagnostics);
+    return resolved;
   }
 
-  private resolve<T extends JsonValue>(flagKey: string, defaultValue: T, context: EvaluationContext): Resolution<T> {
-    let normalized: JsonObject;
-    try { normalized = contextObject(context); }
-    catch (error) { return errorResolution(defaultValue, 'INVALID_CONTEXT', message(error)); }
-    return this.telemetry.evaluation(flagKey, () => this.runtime.evaluate(flagKey, defaultValue, normalized));
-  }
+  private readonly sourceDiagnostics = (context?: JsonObject) => this.runtime.diagnostics(context);
 }
 
 function details<T extends JsonValue>(result: Resolution<T>): ResolutionDetails<T> {

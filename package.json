@@ -1,6 +1,6 @@
 {
   "name": "@cloudcare/gfeature-web",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0",
   "description": "GFeature OpenFeature provider for web browsers",
   "type": "module",
   "main": "./dist/index.js",
