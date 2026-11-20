@@ -3,7 +3,7 @@
 ## Start the local mock
 
 The Go repository includes the development configuration service and a sample snapshot.
-From a clone of [gfeature-go](https://github.com/GuanceCloud/gfeature-go), run the following with Go 1.25 or later.
+From a clone of [gfeature-go](https://github.com/GuanceCloud/gfeature-go), run the following with Go 1.26 or later.
 
 ```sh
 go run ./cmd/gfeature-center -seed center/seed.json -listen 127.0.0.1:8080 \
