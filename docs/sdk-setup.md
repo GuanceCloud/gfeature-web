@@ -25,6 +25,22 @@ Set the endpoint to the DataWay site URL and use the workspace Client Token, pro
 and environment of the published flags. The Web SDK also takes the RUM application
 ID to associate flag data with its RUM application.
 
+Use the site's base URL for `GFEATURE_ENDPOINT` (Web: `endpoint`). The SDK
+appends `/v1/gfeature/…` and sends the Client Token in `X-Token`.
+Use the DataKit OTLP receiver for `OTEL_EXPORTER_OTLP_ENDPOINT` and the RUM
+application's intake URL for the browser RUM `site` setting.
+
+With the server variables exported, check the published scope from the application host.
+The local mock returns `{"status":"ok"}` for `demo/development`.
+
+```sh
+curl -fsS --get "${GFEATURE_ENDPOINT%/}/v1/gfeature/healthz" \
+  -H "X-Token: $GFEATURE_CLIENT_TOKEN" \
+  --data-urlencode "project=$GFEATURE_PROJECT" \
+  --data-urlencode "environment=$GFEATURE_ENVIRONMENT" \
+  --data-urlencode 'to_headless=true'
+```
+
 ## Send telemetry to Guance
 
 Follow the integration guide for your SDK. Server applications export OpenTelemetry
@@ -51,6 +67,12 @@ use DataKit's default OTLP mapping and the default Web Action names.
 | Which Web exposures were recorded? | RUM Action with `action_name=gfeature_flag_exposure` | Filter by `app_id` and `gfeature_flag_key`. Group by `gfeature_variant`. Use `gfeature_revision`, `gfeature_reason`, and `gfeature_rule_id` to select the experiment. The Web adapter deduplicates exposures. |
 | How many payment calls succeeded? | `otel_service` metric `gfeature.tracking.events` | Filter by `gfeature_tracking_name` (the name passed to `track`) and `gfeature_outcome=success`. Each successful call adds one, regardless of payment amount. |
 | Which Web group gets a payment? | RUM Action with `action_name=gfeature_tracking` | Filter by `gfeature_event_name`. Group by `gfeature_flag_<alias>_variant`. Use `gfeature_event_value` for the numeric value passed to `track`. |
+
+Use a stable `targetingKey` per user for percentage rollouts. To attribute a
+payment, keep the variant the user actually saw. Changing weights can change
+the variant returned on a later evaluation. On Web, read the flag and call
+`track` through the same domain client. If the application retries a payment
+notification, deduplicate it by order or payment ID before calling `track`.
 
 The native tracking counter carries project, environment, mode, provider name,
 tracking name, and outcome, plus `app_id` on Web when configured. For

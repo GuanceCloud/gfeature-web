@@ -2,10 +2,10 @@
 
 Browser provider for the official `@openfeature/web-sdk`.
 
-**Connecting Web GFeature to Guance requires the Guance Web RUM SDK.**
-Initialize RUM before registering the GFeature Provider so it can send flag
-exposures and business actions to the RUM application. You can initialize the
-SDK in your browser entry point or use Beacon Rumable to load it.
+To send flag exposures and business actions to a Guance RUM application,
+initialize RUM before registering the GFeature Provider. You can initialize
+RUM in the browser entry point or use Beacon Rumable to load it. For flag
+evaluation alone, use the [local example](#read-your-first-flag).
 
 - [Connect GFeature to Guance RUM](#observability-cloud-rum)
 - [Load the RUM SDK with Beacon Rumable](#use-a-rum-sdk-loaded-by-beacon-rumable)
@@ -53,7 +53,8 @@ from the flag environment. They can be the same URL when both routes are
 served by that site. Initialize RUM once per page. If the app already does
 this, pass its initialized client to `guanceRum.client`. Put this in your
 browser entry point so RUM starts before GFeature. For server-rendered
-applications, run this entry point on the client.
+applications, run this entry point on the client. Use the current user's
+stable ID for `currentUser.id`.
 
 ```ts
 import { datafluxRum } from '@cloudcare/browser-rum';
@@ -83,25 +84,31 @@ const provider = new GFeatureWebProvider({
   guanceRum: {
     client: datafluxRum,
     exposureFlags: { 'checkout.v2': 'checkout_v2' },
-    trackingAttributeKeys: ['currency', 'featureVariant'],
+    trackingAttributeKeys: ['currency'],
   },
 });
 
-await OpenFeature.setContext({ targetingKey: 'user-42' });
-await OpenFeature.setProviderAndWait(provider);
+const domain = 'checkout';
+await OpenFeature.setContext(domain, { targetingKey: currentUser.id });
+await OpenFeature.setProviderAndWait(domain, provider);
+const client = OpenFeature.getClient(domain);
 
-const client = OpenFeature.getClient();
-const details = client.getBooleanDetails('checkout.v2', false);
+// Call when rendering checkout for the current user.
+export function isNewCheckoutEnabled() {
+  return client.getBooleanValue('checkout.v2', false);
+}
 
-// Call this from the application after a successful checkout.
-export function trackCheckoutCompleted() {
-  client.track('checkout_completed', {
-    value: 1,
-    currency: 'USD',
-    featureVariant: details.variant ?? 'unknown',
-  });
+// Call once when the application confirms payment.
+export function trackCheckoutCompleted(amount: number, currency: string) {
+  client.track('checkout_completed', { value: amount, currency });
 }
 ```
+
+On account switch, await `OpenFeature.setContext(domain, { targetingKey: nextUser.id })`
+before rendering checkout again. Evaluate and track through the same domain
+client. The adapter adds its recorded assignment to the payment Action as
+`gfeature_flag_checkout_v2_variant`. A new user who pays before evaluating
+the flag has no attributed variant.
 
 ### Verify exposures and business actions in Guance
 
@@ -109,7 +116,9 @@ In the RUM application's **Action** explorer, find `gfeature_flag_exposure`
 after a successful flag evaluation. Open its details and check
 `gfeature_flag_key=checkout.v2` and `gfeature_variant`. Then complete a
 checkout and find `gfeature_tracking` with
-`gfeature_event_name=checkout_completed`. To test intake before deploying a
+`gfeature_event_name=checkout_completed`. Check that
+`gfeature_flag_checkout_v2_variant` matches the exposure's `gfeature_variant`
+and that `gfeature_event_value` matches the amount. To test intake before deploying a
 published flag, [send the standalone demo's Actions to your RUM app](telemetry-demo/README.md).
 
 If neither Action appears, confirm that the app has recent View data and check
