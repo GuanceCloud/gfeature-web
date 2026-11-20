@@ -262,6 +262,36 @@ test('remote mode bulk-loads each static context and keeps evaluation synchronou
   }
 });
 
+test('a failed bulk refresh retains a flag until a successful empty response removes it', async () => {
+  let respond = () => json({ metadata: { revision: 1 }, flags: [
+    { key: 'welcome', value: 'hello', variant: 'on', reason: 'TARGETING_MATCH' },
+  ] });
+  const provider = new GFeatureWebProvider({
+    endpoint: 'https://flags.example.test', project: 'demo', environment: 'web',
+    mode: Mode.RemoteOfrep, disableSse: true, disableRemoteHealthCheck: true,
+    transport: { fetch: async () => respond() }, telemetry: { disabled: true }, logger,
+  });
+  try {
+    await OpenFeature.setContext({ targetingKey: 'reader' });
+    await OpenFeature.setProviderAndWait(provider);
+    const client = OpenFeature.getClient();
+    const read = () => client.getStringDetails('welcome', 'fallback');
+    assert.equal(read().value, 'hello');
+
+    respond = () => json({}, 503);
+    await assert.rejects(provider.refresh(), /503/);
+    const stale = read();
+    assert.deepEqual([stale.value, stale.variant, stale.reason], ['hello', 'on', 'STALE']);
+
+    respond = () => json({ metadata: { revision: 2 }, flags: [] });
+    await provider.refresh();
+    const removed = read();
+    assert.deepEqual([removed.value, removed.variant, removed.reason, removed.errorCode], ['fallback', undefined, 'ERROR', 'FLAG_NOT_FOUND']);
+  } finally {
+    await OpenFeature.close();
+  }
+});
+
 test('remote mode requires targetingKey before becoming ready', async () => {
   const provider = new GFeatureWebProvider({
     endpoint: 'https://flags.example.test',

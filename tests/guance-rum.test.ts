@@ -526,6 +526,42 @@ test('a fallback and two eligible rules sharing the control variant each emit on
   } finally { await OpenFeature.close(); }
 });
 
+test('checkout keeps its exposure through a failed refresh and attributes payments after reweighting', async () => {
+  const rum = new RumMock();
+  let respond = () => new Response(null, { status: 304 });
+  const provider = new GFeatureWebProvider({
+    project: 'shop', environment: 'test', endpoint: 'https://flags.test', disableSse: true,
+    initialSnapshot: checkoutSnapshot('shop', 'A'), refreshIntervalMs: 3_600_000,
+    transport: { fetch: async () => respond() },
+    guanceRum: { client: rum, exposureFlags: { checkout: 'checkout' } },
+  });
+  try {
+    await OpenFeature.setContext('orders', { targetingKey: 'buyer' });
+    await OpenFeature.setProviderAndWait('orders', provider);
+    const client = OpenFeature.getClient('orders');
+    assert.equal(client.getStringDetails('checkout', '').variant, 'A');
+
+    respond = () => new Response(null, { status: 503 });
+    await assert.rejects(provider.refresh());
+    assert.equal(client.getStringDetails('checkout', '').variant, 'A');
+    client.track('paid', { value: 19 });
+
+    respond = () => Response.json({ ...checkoutSnapshot('shop', 'B'), revision: 2 });
+    await provider.refresh();
+    client.track('paid', { value: 5 });
+    assert.equal(client.getStringDetails('checkout', '').variant, 'B');
+    assert.equal(client.getStringDetails('checkout', '').variant, 'B');
+    client.track('paid', { value: 7 });
+
+    const exposures = rum.actions.filter(action => action.name === 'gfeature_flag_exposure');
+    assert.deepEqual(exposures.map(({ context }) => [context.gfeature_revision, context.gfeature_variant]),
+      [[1, 'A'], [2, 'B']]);
+    const payments = rum.actions.filter(action => action.name === 'gfeature_tracking');
+    assert.deepEqual(payments.map(({ context }) => [context.gfeature_event_value, context.gfeature_flag_checkout_variant ?? null]),
+      [[19, 'A'], [5, null], [7, 'B']]);
+  } finally { await OpenFeature.close(); }
+});
+
 test('one user pays from two domains with different targeting attributes', async () => {
   const rum = new RumMock();
   const snapshot = checkoutSnapshot('shop', 'B');

@@ -31,24 +31,42 @@ try {
           type: 'boolean',
           enabled: true,
           offVariant: 'off',
-          variants: { on: true, off: false },
-          rules: [{ id: 'browser-user', conditions: [{ attribute: 'surface', operator: 'equals', value: 'web' }], serve: { variant: 'on' } }],
+          variants: { on: true, preview: true, off: false },
+          rules: [
+            { id: 'preview-buyer', conditions: [{ attribute: 'targetingKey', operator: 'equals', value: 'chrome-preview' }], serve: { variant: 'preview' } },
+            { id: 'browser-user', conditions: [{ attribute: 'surface', operator: 'equals', value: 'web' }], serve: { variant: 'on' } },
+          ],
         },
       },
     },
   });
   await OpenFeature.setProviderAndWait(provider);
-  await OpenFeature.setContext({ targetingKey: 'chrome-smoke', surface: 'web' });
-  const details = OpenFeature.getClient().getBooleanDetails('greeting', false);
-  if (!details.value || details.reason !== 'TARGETING_MATCH') throw new Error(`unexpected resolution: ${JSON.stringify(details)}`);
-  if (rumContext.get('gfeature_revision') !== 1 || rumContext.get('gfeature_flag_greeting_variant') !== 'on') {
-    throw new Error(`unexpected RUM context: ${JSON.stringify(Object.fromEntries(rumContext))}`);
+  const client = OpenFeature.getClient();
+  for (const [targetingKey, variant, amount] of [['chrome-smoke', 'on', 19], ['chrome-preview', 'preview', 7]] as const) {
+    const start = rumActions.length;
+    await OpenFeature.setContext({ targetingKey, surface: 'web' });
+    if (rumContext.has('gfeature_flag_greeting_variant')) throw new Error('previous buyer still in RUM context');
+    const details = client.getBooleanDetails('greeting', false);
+    if (!details.value || details.variant !== variant || details.reason !== 'TARGETING_MATCH') {
+      throw new Error(`unexpected resolution: ${JSON.stringify(details)}`);
+    }
+    if (rumContext.get('gfeature_revision') !== 1 || rumContext.get('gfeature_flag_greeting_variant') !== variant) {
+      throw new Error(`unexpected RUM context: ${JSON.stringify(Object.fromEntries(rumContext))}`);
+    }
+    client.getBooleanValue('greeting', false);
+    client.track('paid', { value: amount });
+    const actions = rumActions.slice(start);
+    const [exposure, payment] = actions;
+    if (actions.length !== 2 || exposure?.name !== 'gfeature_flag_exposure' || exposure.context?.gfeature_variant !== variant
+      || payment?.name !== 'gfeature_tracking' || payment.context?.gfeature_event_name !== 'paid'
+      || payment.context.gfeature_flag_greeting_variant !== variant || payment.context.gfeature_event_value !== amount) {
+      throw new Error(`unexpected RUM actions for ${targetingKey}: ${JSON.stringify(actions)}`);
+    }
   }
-  if (rumActions.length !== 1 || rumActions[0]?.name !== 'gfeature_flag_exposure') {
-    throw new Error(`unexpected RUM actions: ${JSON.stringify(rumActions)}`);
-  }
+  const revision = provider.diagnostics().revision;
+  await OpenFeature.close();
   document.documentElement.dataset.status = 'pass';
-  result.value = `PASS revision=${provider.diagnostics().revision} variant=${details.variant} rum=${rumActions.length}`;
+  result.value = `PASS revision=${revision} rum=${rumActions.length}`;
 } catch (error) {
   document.documentElement.dataset.status = 'fail';
   result.value = `FAIL ${error instanceof Error ? error.message : String(error)}`;

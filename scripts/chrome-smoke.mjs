@@ -26,7 +26,7 @@ try {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('smoke server did not bind');
   const html = await runChrome(chrome, profile, `http://127.0.0.1:${address.port}/`);
-  if (!html.includes('data-status="pass"') || !html.includes('PASS revision=1 variant=on rum=1')) {
+  if (!html.includes('data-status="pass"') || !html.includes('PASS revision=1 rum=4')) {
     throw new Error(`browser smoke failed:\n${html.slice(-2000)}`);
   }
   console.log('Chrome smoke passed');

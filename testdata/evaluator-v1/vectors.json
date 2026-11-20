@@ -78,6 +78,19 @@
           }
         ]
       },
+      "checkout-aa": {
+        "key": "checkout-aa", "type": "boolean", "enabled": true,
+        "offVariant": "off", "variants": {"off": false, "A": true, "B": true},
+        "rules": [
+          {"id": "half", "percentage": [{"variant": "A", "weight": 5000}, {"variant": "B", "weight": 5000}]}
+        ]
+      },
+      "checkout-offer": {
+        "key": "checkout-offer", "type": "boolean", "enabled": true,
+        "offVariant": "off", "variants": {"off": false, "on": true},
+        "prerequisites": [{"flagKey": "checkout-aa", "variant": "B"}],
+        "rules": [{"id": "show-offer", "serve": {"variant": "on"}}]
+      },
       "disabled": {
         "key": "disabled",
         "type": "number",
@@ -218,6 +231,48 @@
       "context": {"targetingKey": "user-42"},
       "now": "2026-07-01T00:00:00Z",
       "expected": {"value": false, "variant": "off", "reason": "SPLIT", "ruleId": "half"}
+    },
+    {
+      "name": "UTF-8 buyer at bucket 4999 stays in the first half",
+      "flagKey": "rollout", "defaultValue": false, "context": {"targetingKey": "买家-12161"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": true, "variant": "on", "reason": "SPLIT", "ruleId": "half"}
+    },
+    {
+      "name": "UTF-8 buyer at bucket 5000 enters the second half",
+      "flagKey": "rollout", "defaultValue": true, "context": {"targetingKey": "买家-8216"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": false, "variant": "off", "reason": "SPLIT", "ruleId": "half"}
+    },
+    {
+      "name": "an anonymous buyer gets the default without entering the split",
+      "flagKey": "rollout", "defaultValue": true, "context": {"plan": "pro"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": false, "variant": "off", "reason": "DEFAULT"}
+    },
+    {
+      "name": "A/A buyer receives variant A with the feature enabled",
+      "flagKey": "checkout-aa", "defaultValue": false, "context": {"targetingKey": "buyer-2"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": true, "variant": "A", "reason": "SPLIT", "ruleId": "half"}
+    },
+    {
+      "name": "A/A buyer receives variant B with the same enabled value",
+      "flagKey": "checkout-aa", "defaultValue": false, "context": {"targetingKey": "buyer-1"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": true, "variant": "B", "reason": "SPLIT", "ruleId": "half"}
+    },
+    {
+      "name": "variant A does not satisfy a variant B prerequisite despite equal values",
+      "flagKey": "checkout-offer", "defaultValue": true, "context": {"targetingKey": "buyer-2"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": false, "variant": "off", "reason": "PREREQUISITE_FAILED"}
+    },
+    {
+      "name": "variant B satisfies the offer prerequisite",
+      "flagKey": "checkout-offer", "defaultValue": false, "context": {"targetingKey": "buyer-1"},
+      "now": "2026-07-01T00:00:00Z",
+      "expected": {"value": true, "variant": "on", "reason": "TARGETING_MATCH", "ruleId": "show-offer"}
     },
     {
       "name": "disabled flag",
