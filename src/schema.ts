@@ -46,6 +46,7 @@ function normalizeFlag(value: unknown): unknown {
     key: value.key ?? '', type: value.type ?? '', enabled: value.enabled ?? false,
     offVariant: value.offVariant ?? '', variants: clone(value.variants),
   };
+  if (value.forcedVariantKey !== undefined) result.forcedVariantKey = clone(value.forcedVariantKey);
   normalizeArray(result, value, 'prerequisites', normalizePrerequisite);
   normalizeArray(result, value, 'rules', normalizeRule);
   if (isObject(value.metadata) && Object.keys(value.metadata).length) result.metadata = clone(value.metadata);
@@ -64,6 +65,12 @@ function normalizeRule(value: unknown): unknown {
     result.timeWindow = window;
   } else if (value.timeWindow !== undefined) result.timeWindow = clone(value.timeWindow);
   normalizeArray(result, value, 'conditions', normalizeCondition);
+  if (value.conditionGroups !== undefined) {
+    result.conditionGroups = Array.isArray(value.conditionGroups)
+      ? value.conditionGroups.map((group) => Array.isArray(group) ? group.map(normalizeCondition) : clone(group))
+      : clone(value.conditionGroups);
+  }
+  if (value.matchTrafficBps !== undefined) result.matchTrafficBps = clone(value.matchTrafficBps);
   if (value.serve !== undefined && value.serve !== null) {
     result.serve = isObject(value.serve) ? { variant: value.serve.variant ?? '' } : clone(value.serve);
   }

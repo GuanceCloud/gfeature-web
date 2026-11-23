@@ -13,7 +13,9 @@ const operators = new Set([
 export function validateSnapshot(snapshot: JsonObject): void {
   validateJsonValue(snapshot, 'snapshot');
   if (snapshot.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) throw new Error(`unsupported snapshot schema version ${String(snapshot.schemaVersion)}`);
-  if (snapshot.evaluatorVersion !== EVALUATOR_VERSION) throw new Error(`unsupported evaluator version ${String(snapshot.evaluatorVersion)}`);
+  if (snapshot.evaluatorVersion !== EVALUATOR_VERSION) {
+    throw new Error(`unsupported evaluator version ${String(snapshot.evaluatorVersion)} for schema ${String(snapshot.schemaVersion)}`);
+  }
   if (typeof snapshot.project !== 'string' || !snapshot.project || typeof snapshot.environment !== 'string' || !snapshot.environment) {
     throw new Error('project and environment are required');
   }
@@ -53,6 +55,9 @@ function validateFlag(key: string, value: unknown, flags: Record<string, unknown
   if (typeof value.enabled !== 'boolean') throw new Error(`flag ${JSON.stringify(key)} enabled must be boolean`);
   if (!isObject(value.variants) || !Object.keys(value.variants).length) throw new Error(`flag ${JSON.stringify(key)} has no variants`);
   if (typeof value.offVariant !== 'string' || !Object.hasOwn(value.variants, value.offVariant)) throw new Error(`flag ${JSON.stringify(key)} references a missing off variant`);
+  if (value.forcedVariantKey !== undefined && (!nonEmptyString(value.forcedVariantKey) || !Object.hasOwn(value.variants, value.forcedVariantKey))) {
+    throw new Error('forcedVariantKey must reference an existing variant');
+  }
   for (const [variant, variantValue] of Object.entries(value.variants)) {
     if (!matchesType(variantValue, String(type))) throw new Error(`flag ${JSON.stringify(key)} variant ${JSON.stringify(variant)} does not match type ${JSON.stringify(type)}`);
   }
@@ -94,6 +99,18 @@ function validateRule(flagKey: string, index: number, flag: Record<string, unkno
   const conditions = value.conditions ?? [];
   if (!Array.isArray(conditions)) throw new Error('rule conditions must be an array');
   conditions.forEach(validateCondition);
+  if (value.matchTrafficBps !== undefined && (!Number.isSafeInteger(value.matchTrafficBps) || Number(value.matchTrafficBps) < 0 || Number(value.matchTrafficBps) > 10_000)) {
+    throw new Error('matchTrafficBps must be an integer between 0 and 10000');
+  }
+  if (value.conditionGroups !== undefined) {
+    if (value.conditions !== undefined || !Array.isArray(value.conditionGroups)) {
+      throw new Error('conditionGroups must be an array and cannot be combined with conditions');
+    }
+    for (const group of value.conditionGroups) {
+      if (!Array.isArray(group) || !group.length) throw new Error('condition group must be a non-empty array');
+      group.forEach(validateCondition);
+    }
+  }
 }
 
 function validateCondition(value: unknown): void {

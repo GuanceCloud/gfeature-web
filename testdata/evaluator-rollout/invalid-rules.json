@@ -1,0 +1,19 @@
+{"cases": [
+  {"name": "empty inner group", "fields": {"conditionGroups": [[]]}},
+  {"name": "null inner group", "fields": {"conditionGroups": [null]}},
+  {"name": "null group list", "fields": {"conditionGroups": null}},
+  {"name": "numeric object as group list", "fields": {"conditionGroups": {"0": [{"attribute": "plan", "operator": "exists"}]}}},
+  {"name": "numeric object as inner group", "fields": {"conditionGroups": [{"0": {"attribute": "plan", "operator": "exists"}}]}},
+  {"name": "both targeting formats", "fields": {"conditions": [], "conditionGroups": []}},
+  {"name": "unknown group condition field", "fields": {"conditionGroups": [[{"attribute": "plan", "operator": "exists", "extra": 1}]]}},
+  {"name": "empty group condition values", "fields": {"conditionGroups": [[{"attribute": "plan", "operator": "exists", "values": []}]]}},
+  {"name": "null group condition values", "fields": {"conditionGroups": [[{"attribute": "plan", "operator": "exists", "values": null}]]}},
+  {"name": "object as group condition values", "fields": {"conditionGroups": [[{"attribute": "plan", "operator": "exists", "values": {}}]]}},
+  {"name": "negative exposure", "fields": {"matchTrafficBps": -1}},
+  {"name": "fractional exposure", "fields": {"matchTrafficBps": 0.5}},
+  {"name": "over 100 percent exposure", "fields": {"matchTrafficBps": 10001}},
+  {"name": "null exposure", "fields": {"matchTrafficBps": null}},
+  {"name": "string exposure", "fields": {"matchTrafficBps": "500"}},
+  {"name": "boolean exposure", "fields": {"matchTrafficBps": true}},
+  {"name": "backend-only schedule", "fields": {"rollout": {"stepsBps": [500, 10000], "currentStepIndex": 0}}}
+]}

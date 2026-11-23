@@ -1,0 +1,159 @@
+{
+  "schemaVersion": 1,
+  "evaluatorVersion": 1,
+  "project": "rollout",
+  "environment": "test",
+  "revision": 41,
+  "flags": {
+    "demo.order_details_v2": {
+      "key": "demo.order_details_v2",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 500, "percentage": [{"variant": "treatment", "weight": 5000}, {"variant": "control", "weight": 5000}]},
+        {"id": "next-rule", "conditions": [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}], "serve": {"variant": "continue"}}
+      ]
+    },
+    "zero": {
+      "key": "zero",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 0, "serve": {"variant": "treatment"}},
+        {"id": "next-rule", "conditions": [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}], "serve": {"variant": "continue"}}
+      ]
+    },
+    "no-key-full": {
+      "key": "no-key-full",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "everyone", "conditionGroups": [], "matchTrafficBps": 10000, "serve": {"variant": "treatment"}}
+      ]
+    },
+    "omitted-exposure": {
+      "key": "omitted-exposure",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "all", "serve": {"variant": "treatment"}}
+      ]
+    },
+    "json-operand": {
+      "key": "json-operand",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "object", "conditionGroups": [[{"attribute": "labels", "operator": "equals", "value": {}}]], "serve": {"variant": "treatment"}}
+      ]
+    },
+    "group-list-operand": {
+      "key": "group-list-operand",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new"},
+      "rules": [
+        {"id": "in-list", "conditionGroups": [[{"attribute": "labels", "operator": "in", "values": [{}, "internal"]}]], "serve": {"variant": "treatment"}}
+      ]
+    },
+    "phase-10": {
+      "key": "phase-10",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 1000, "serve": {"variant": "treatment"}},
+        {"id": "next-rule", "conditions": [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}], "serve": {"variant": "continue"}}
+      ]
+    },
+    "phase-25": {
+      "key": "phase-25",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 2500, "serve": {"variant": "treatment"}},
+        {"id": "next-rule", "conditions": [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}], "serve": {"variant": "continue"}}
+      ]
+    },
+    "phase-50": {
+      "key": "phase-50",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 5000, "serve": {"variant": "treatment"}},
+        {"id": "next-rule", "conditions": [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}], "serve": {"variant": "continue"}}
+      ]
+    },
+    "phase-100": {
+      "key": "phase-100",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 10000, "serve": {"variant": "treatment"}},
+        {"id": "next-rule", "conditions": [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}], "serve": {"variant": "continue"}}
+      ]
+    },
+    "disabled": {
+      "key": "disabled",
+      "type": "string",
+      "enabled": false,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 10000, "percentage": [{"variant": "treatment", "weight": 5000}, {"variant": "control", "weight": 5000}]}
+      ],
+      "forcedVariantKey": "forced"
+    },
+    "forced": {
+      "key": "forced",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 0, "percentage": [{"variant": "treatment", "weight": 5000}, {"variant": "control", "weight": 5000}]}
+      ],
+      "forcedVariantKey": "forced",
+      "prerequisites": [{"flagKey": "disabled", "variant": "treatment"}]
+    },
+    "after-cancel": {
+      "key": "after-cancel",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "resumed", "serve": {"variant": "treatment"}}
+      ]
+    },
+    "failed-prerequisite": {
+      "key": "failed-prerequisite",
+      "type": "string",
+      "enabled": true,
+      "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new", "continue": "next", "forced": "override"},
+      "rules": [
+        {"id": "rollout", "conditionGroups": [[{"attribute": "plan", "operator": "equals", "value": "team"}, {"attribute": "country", "operator": "equals", "value": "CN"}], [{"attribute": "accountTier", "operator": "equals", "value": "pilot"}]], "matchTrafficBps": 10000, "percentage": [{"variant": "treatment", "weight": 5000}, {"variant": "control", "weight": 5000}]}
+      ],
+      "prerequisites": [{"flagKey": "disabled", "variant": "treatment"}]
+    }
+  }
+}

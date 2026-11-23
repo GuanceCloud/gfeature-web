@@ -3,9 +3,9 @@ import type { JsonObject } from './types.js';
 
 const SNAPSHOT = ['schemaVersion', 'evaluatorVersion', 'project', 'environment', 'revision', 'etag', 'generatedAt', 'segments', 'flags', 'integrity'];
 const SEGMENT = ['key', 'included', 'excluded', 'conditions'];
-const FLAG = ['key', 'type', 'enabled', 'offVariant', 'variants', 'prerequisites', 'rules', 'metadata'];
+const FLAG = ['key', 'type', 'enabled', 'offVariant', 'forcedVariantKey', 'variants', 'prerequisites', 'rules', 'metadata'];
 const PREREQUISITE = ['flagKey', 'variant'];
-const RULE = ['id', 'segment', 'timeWindow', 'conditions', 'serve', 'percentage'];
+const RULE = ['id', 'segment', 'timeWindow', 'conditions', 'conditionGroups', 'matchTrafficBps', 'serve', 'percentage'];
 const WINDOW = ['start', 'end'];
 const CONDITION = ['attribute', 'operator', 'value', 'values'];
 const SERVE = ['variant'];
@@ -26,6 +26,14 @@ function rule(value: unknown): void {
   shape(value, RULE, 'rule', (entry) => {
     shape(entry.timeWindow, WINDOW, 'time window');
     conditions(entry.conditions);
+    if (Object.hasOwn(entry, 'conditions') && Object.hasOwn(entry, 'conditionGroups')) {
+      throw new Error('conditions and conditionGroups cannot be combined');
+    }
+    list(entry.conditionGroups, (group) => list(group, (condition) => shape(condition, CONDITION, 'condition', (item) => {
+      if (Object.hasOwn(item, 'values') && (!Array.isArray(item.values) || !item.values.length)) {
+        throw new Error('group condition values must be a non-empty array');
+      }
+    })));
     shape(entry.serve, SERVE, 'serve');
     list(entry.percentage, (allocation) => shape(allocation, ALLOCATION, 'allocation'));
   });

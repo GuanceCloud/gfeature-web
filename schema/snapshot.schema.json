@@ -55,6 +55,7 @@
         "type": {"enum": ["boolean", "string", "number", "object"]},
         "enabled": {"type": "boolean"},
         "offVariant": {"type": "string", "minLength": 1},
+        "forcedVariantKey": {"type": "string", "minLength": 1},
         "variants": {"type": "object", "minProperties": 1},
         "prerequisites": {
           "type": "array",
@@ -91,6 +92,11 @@
           "type": "array",
           "items": {"$ref": "#/$defs/condition"}
         },
+        "conditionGroups": {
+          "type": "array",
+          "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/condition"}}
+        },
+        "matchTrafficBps": {"type": "integer", "minimum": 0, "maximum": 10000},
         "serve": {"$ref": "#/$defs/serve"},
         "percentage": {
           "type": "array",
@@ -98,6 +104,7 @@
           "minItems": 1
         }
       },
+      "not": {"required": ["conditions", "conditionGroups"]},
       "oneOf": [
         {"required": ["serve"], "not": {"required": ["percentage"]}},
         {"required": ["percentage"], "not": {"required": ["serve"]}}

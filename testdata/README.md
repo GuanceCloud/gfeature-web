@@ -15,3 +15,13 @@ Language SDKs may add cases but must not edit existing expected results. A
 semantic change requires a new evaluator, integrity, or vector format version.
 The deterministic private seed is test data only and must never be used outside
 tests.
+
+`evaluator-rollout/snapshot.json` and `evaluator-rollout/vectors.json` exercise nested condition
+groups, current rollout percentages, fallthrough and override priority. Each SDK
+checks the same local evaluation results and rejects the malformed rules in
+`evaluator-rollout/invalid-rules.json`. In the monorepo, run an SDK test
+command through `bash scripts/test-with-ofrep.sh <command>` so those cases also
+run against the Go Mock Center's OFREP endpoint. Standalone SDK checkouts can use
+`GFEATURE_TEST_OFREP_ENDPOINT` to point at a Mock Center seeded with the fixture.
+The local-only vectors that omit `targetingKey` have corresponding HTTP 400
+assertions in the Go OFREP test.
