@@ -45,6 +45,7 @@ export class GFeatureWebProvider implements Provider {
   private readonly runtime: ProviderRuntime;
   private readonly domains = new Set<string | undefined>();
   private initializing: Promise<void> | undefined;
+  private readonly remoteInitializations = new Set<Promise<void>>();
   private readonly pendingTracks = new Set<Promise<void>>();
   private readonly healthChecks = new Set<Promise<void>>();
 
@@ -95,7 +96,13 @@ export class GFeatureWebProvider implements Provider {
 
   async initialize(context?: EvaluationContext): Promise<void> {
     if (this.runtime.isClosed()) throw new Error('provider is shut down');
-    if (this.runtime instanceof RemoteRuntime) return this.initializeOnce(context);
+    if (this.runtime instanceof RemoteRuntime) {
+      const operation = this.initializeOnce(context);
+      this.remoteInitializations.add(operation);
+      try { await operation; }
+      finally { this.remoteInitializations.delete(operation); }
+      return;
+    }
     if (this.runtime.readyForEvaluation()) return;
     if (this.initializing) return this.initializing;
     const operation = this.initializeOnce(context);
@@ -143,6 +150,7 @@ export class GFeatureWebProvider implements Provider {
     const closing = this.runtime.shutdown();
     await Promise.allSettled([
       ...(this.initializing ? [this.initializing] : []),
+      ...this.remoteInitializations,
       ...this.healthChecks,
       ...this.pendingTracks,
     ]);
@@ -166,7 +174,7 @@ export class GFeatureWebProvider implements Provider {
     return this.resolveTyped(flagKey, defaultValue as JsonValue, context, 'object') as ResolutionDetails<T>;
   }
 
-  track(trackingEventName: string, context: EvaluationContext, trackingEventDetails: TrackingEventDetails): void {
+  track(trackingEventName: string, context: EvaluationContext, trackingEventDetails: TrackingEventDetails = {}): void {
     let event: TrackingEvent;
     try {
       const normalizedContext = contextObject(context);

@@ -1,5 +1,5 @@
 export { GFeatureWebProvider, GFeatureWebProvider as GFeatureProvider } from './provider.js';
-export { BrowserStorageCache, SnapshotCacheRejectedError, type SnapshotCache, type SnapshotCacheEntry } from './cache.js';
+export { BrowserStorageCache, SnapshotCacheRejectedError, type SnapshotCache, type SnapshotCacheEntry, type SnapshotCacheInvalidation } from './cache.js';
 export { resolveConfig, type GFeatureWebConfig, type ResolvedConfig } from './config.js';
 export { Snapshot } from './snapshot.js';
 export { evaluate } from './evaluator.js';

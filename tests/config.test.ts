@@ -17,14 +17,10 @@ test('remote mode rejects context-sensitive persistent cache', () => {
   }), /does not use snapshots or persistent cache/);
 });
 
-test('trusted key bytes are copied from caller-owned configuration', () => {
-  const key = new Uint8Array(32);
-  key[0] = 7;
-  const config = resolveConfig({
-    project: 'demo', environment: 'web', endpoint: 'https://example.test', trustedSigningKeys: { primary: key },
-  });
-  key[0] = 9;
-  assert.equal((config.trustedSigningKeys.primary as Uint8Array)[0], 7);
+test('signing keys and required signatures are rejected at configuration', () => {
+  const config = { project: 'demo', environment: 'test', endpoint: 'https://example.invalid' };
+  assert.throws(() => resolveConfig({ ...config, trustedSigningKeys: { primary: new Uint8Array(32) } }), /signing is disabled/);
+  assert.throws(() => resolveConfig({ ...config, requireSignedSnapshots: true }), /signing is disabled/);
 });
 
 test('transport disables redirects for requests and streams', async () => {

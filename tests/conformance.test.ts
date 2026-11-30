@@ -116,24 +116,22 @@ test('shared integrity v1 vector verifies checksum and Ed25519 signature', async
   });
   const publicDer = createPublicKey(privateKey).export({ format: 'der', type: 'spki' });
   const publicKey = new Uint8Array(publicDer.subarray(publicDer.length - 32));
-  await new Snapshot(source).verify({ [String(vector.keyId)]: publicKey }, true);
+  await assert.rejects(new Snapshot(source).verify({ [String(vector.keyId)]: publicKey }, true), /signing is disabled/);
 
   const tampered = structuredClone(source);
   ((tampered.flags as JsonObject).enabled as JsonObject).enabled = false;
-  await assert.rejects(new Snapshot(tampered).verify({ [String(vector.keyId)]: publicKey }, true), /checksum mismatch/);
+  await assert.rejects(new Snapshot(tampered).verify({ [String(vector.keyId)]: publicKey }, true), /signing is disabled/);
 });
 
-test('signed snapshot cache serialization preserves original document', async () => {
-  const vector = JSON.parse(await readFile(new URL('testdata/integrity-v1/cache-roundtrip.json', ROOT), 'utf8')) as JsonObject;
-  const publicKey = new Uint8Array(Buffer.from(String(vector.publicKeyBase64), 'base64'));
-  const trusted = { [String(vector.keyId)]: publicKey };
+test('checksum snapshot cache serialization preserves original document', async () => {
+  const vector = JSON.parse(await readFile(new URL('testdata/integrity-v1/checksum-roundtrip.json', ROOT), 'utf8')) as JsonObject;
   const source = new Snapshot(vector.snapshot as JsonObject);
-  await source.verify(trusted, true);
+  await source.verify({}, false);
   const payload = source.toJson();
   const serialized = JSON.parse(payload) as JsonObject;
   assert.deepEqual(serialized.segments, {});
   assert.deepEqual(((serialized.flags as JsonObject).enabled as JsonObject).rules, []);
-  await Snapshot.fromJson(payload).verify(trusted, true);
+  await Snapshot.fromJson(payload).verify({}, false);
 });
 
 test('shared revision v1 vector', async () => {

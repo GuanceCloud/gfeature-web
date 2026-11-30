@@ -154,7 +154,7 @@ function validatePrerequisites(flags: Record<string, unknown>): void {
   Object.keys(flags).forEach((key) => visit(key, 1));
 }
 
-function validateIntegrityShape(value: unknown): void {
+export function validateIntegrityShape(value: unknown): void {
   if (value === undefined) return;
   if (!isObject(value) || value.algorithm !== 'sha256' || value.canonicalization !== 'JCS') throw new Error('unsupported snapshot integrity metadata');
   if (typeof value.checksum !== 'string' || !/^[0-9a-f]{64}$/.test(value.checksum)) throw new Error('snapshot checksum must be a SHA-256 hex digest');
@@ -165,7 +165,7 @@ function validateIntegrityShape(value: unknown): void {
     return;
   }
   let signatureLength = 0;
-  try { signatureLength = decodeBase64(signature).byteLength; } catch { /* reported below */ }
+  try { if (/^[A-Za-z0-9+/]{86}==$/.test(signature)) signatureLength = decodeBase64(signature).byteLength; } catch { /* reported below */ }
   if (!value.keyId || value.signatureAlgorithm !== 'ed25519' || signatureLength !== 64) throw new Error('snapshot signature is not valid Ed25519 metadata');
 }
 

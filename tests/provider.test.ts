@@ -2,6 +2,7 @@ import type { MeterProvider } from '@opentelemetry/api';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { withChecksum } from './checksum.js';
 import {
   OpenFeature,
   ProviderEvents,
@@ -150,7 +151,7 @@ test('concurrent local initialization owns one worker and shutdown stops polling
     initialSnapshot: source,
     transport: { fetch: async () => {
       requests++;
-      return json(source);
+      return json(withChecksum(source));
     } },
     disableSse: true,
     refreshIntervalMs: 5,
@@ -543,7 +544,7 @@ test('DataWay fetches the configured project and environment after public config
       assert.equal(url.searchParams.has('token'), false);
       assert.equal(new Headers(init.headers).get('X-Token'), 'example');
       assert.equal(new Headers(init.headers).has('Authorization'), false);
-      return Response.json(vectors.snapshot);
+      return Response.json(withChecksum(vectors.snapshot));
     } },
   });
   const provider = new GFeatureWebProvider(resolved);

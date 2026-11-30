@@ -1,5 +1,7 @@
 # GFeature SDK setup
 
+GFeature SDK stable releases start at `0.3.0`, inclusive. Subsequent public releases use plain `X.Y.Z` versions.
+
 ## Start the local mock
 
 The Go repository includes the development configuration service and a sample snapshot.
@@ -10,10 +12,11 @@ go run ./cmd/gfeature-center -seed center/seed.json -listen 127.0.0.1:8080 \
   -client-token local-example -cors-allowed-origins http://127.0.0.1:8000
 ```
 
-For the server SDK examples, export the following in the application shell.
+For the server SDK examples, replace the origin placeholder with the HTTP origin
+of your running mock and export the values in the application shell.
 
 ```sh
-export GFEATURE_ENDPOINT=http://127.0.0.1:8080
+export GFEATURE_ENDPOINT='<YOUR_LOCAL_MOCK_ORIGIN>'
 export GFEATURE_CLIENT_TOKEN=local-example
 export GFEATURE_PROJECT=demo
 export GFEATURE_ENVIRONMENT=development
@@ -21,9 +24,30 @@ export GFEATURE_ENVIRONMENT=development
 
 ## Connect through Guance DataWay
 
-Set the endpoint to the DataWay site URL and use the workspace Client Token, project
-and environment of the published flags. The Web SDK also takes the RUM application
-ID to associate flag data with its RUM application.
+Supply the DataWay base URL for your workspace through the application's
+configuration. Set the project to the workspace UUID and the environment to
+the published environment key. Server examples use the workspace Client Token.
+Browser applications use the workspace Client Token and the RUM application
+ID with `Mode.RemoteOfrep` to evaluate the client view.
+
+```sh
+export GFEATURE_ENDPOINT='<YOUR_DATAWAY_BASE_URL>'
+export GFEATURE_CLIENT_TOKEN='<YOUR_WORKSPACE_CLIENT_TOKEN>'
+export GFEATURE_PROJECT='<YOUR_WORKSPACE_UUID>'
+export GFEATURE_ENVIRONMENT='<YOUR_ENVIRONMENT_KEY>'
+```
+
+Each server SDK's README runs the same flag read with `GFEATURE_MODE=local_snapshot`
+and `GFEATURE_MODE=remote_ofrep`. The Web README shows the corresponding browser
+configurations and sets the OpenFeature context before registration.
+
+In local snapshot mode, the Provider verifies SHA-256 over RFC 8785 JCS JSON
+with the top-level `integrity` field removed. The default configuration accepts
+Backend snapshots with `algorithm: sha256`, `canonicalization: JCS`, and a
+64-character lowercase hexadecimal `checksum`. Use the same endpoint and
+credentials when restoring a scoped cache. An existing cache entry without a
+checksum is ignored until a full verified download repopulates the cache.
+The SDK accepts checksum-only delivery. Signed snapshots, nonempty trust bundles and attempts to enable Ed25519 verification are rejected.
 
 Use the site's base URL for `GFEATURE_ENDPOINT` (Web: `endpoint`). The SDK
 appends `/v1/gfeature/…` and sends the Client Token in `X-Token`.
@@ -43,9 +67,28 @@ curl -fsS --get "${GFEATURE_ENDPOINT%/}/v1/gfeature/healthz" \
 
 ## Send telemetry to Guance
 
-Follow the integration guide for your SDK. Server applications export OpenTelemetry
-metrics and traces to DataKit. Browser applications associate exposures and actions
-with their Guance RUM session.
+For local snapshot and remote OFREP evaluation, five server SDKs can send
+their seven counters and three duration histograms directly to DataKit:
+
+```sh
+export GFEATURE_METRICS_EXPORTER=datakit
+export GFEATURE_DATAKIT_METRICS_ENDPOINT='<YOUR_DATAKIT_BASE_URL>/v1/write/metric'
+export OTEL_SERVICE_NAME='<YOUR_SERVICE_NAME>'
+```
+
+Select the **gfeature** measurement and sum the interval deltas over the query
+window. Group by `service`, `service_instance_id` (host and process ID), or
+the existing flag and variant tags. Histograms use milliseconds and upper bounds
+1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000 and +Inf. Each interval holds up to
+128 instrument/label combinations per provider. Additional series and observations
+with a label over 512 UTF-8 bytes are dropped. A failed HTTP write drops its
+batch. An ambiguous response is never replayed.
+
+The default `otel` exporter keeps the application's metric provider. DataKit's
+default OTLP mapping writes to **otel_service**. Switch dashboards and alerts at
+cutover. Earlier data stays in its original measurement. To roll back, select
+`otel` and restore the dashboard selection. Traces in either mode use the
+application's tracer. Web keeps its own OTLP metrics and Guance RUM actions.
 
 [Go](https://github.com/GuanceCloud/gfeature-go) ·
 [Node.js](https://github.com/GuanceCloud/gfeature-node) ·
@@ -60,12 +103,17 @@ All six SDKs can export OpenTelemetry metrics and traces. Web can additionally
 send exposure and business Actions to its RUM application. The following names
 use DataKit's default OTLP mapping and the default Web Action names.
 
+Successful Go evaluation spans also include `gfeature_snapshot_revision` after
+DataKit mapping. It records the revision actually used for that evaluation;
+failed resolutions have no revision attribute. GFeature does not currently
+post an `sdk_observed` event to Backend or Kodo.
+
 | Question | Guance signal | Fields to use |
 | --- | --- | --- |
 | Which variant did the SDK return? | APM span with `resource=gfeature.evaluate` | `feature_flag_key`, `feature_flag_result_variant`, `feature_flag_result_reason`, `gfeature_mode` |
-| How often was each group evaluated? | `otel_service` metric `gfeature.evaluations` | Filter by `gfeature_project`, `gfeature_environment`, flag key and `gfeature_outcome=success`. Group by `feature_flag_result_variant`. Repeated evaluations by the same user each count. |
+| How often was each group evaluated? | `gfeature` (server direct) or `otel_service` (OTLP), field `gfeature.evaluations` | Filter by `gfeature_project`, `gfeature_environment`, flag key and `gfeature_outcome=success`. Group by `feature_flag_result_variant`. Repeated evaluations by the same user each count. |
 | Which Web exposures were recorded? | RUM Action with `action_name=gfeature_flag_exposure` | Filter by `app_id` and `gfeature_flag_key`. Group by `gfeature_variant`. Use `gfeature_revision`, `gfeature_reason`, and `gfeature_rule_id` to select the experiment. The Web adapter deduplicates exposures. |
-| How many payment calls succeeded? | `otel_service` metric `gfeature.tracking.events` | Filter by `gfeature_tracking_name` (the name passed to `track`) and `gfeature_outcome=success`. Each successful call adds one, regardless of payment amount. |
+| How many payment calls succeeded? | `gfeature` (server direct) or `otel_service` (OTLP), field `gfeature.tracking.events` | Filter by `gfeature_tracking_name` (the name passed to `track`) and `gfeature_outcome=success`. Each successful call adds one, regardless of payment amount. |
 | Which Web group gets a payment? | RUM Action with `action_name=gfeature_tracking` | Filter by `gfeature_event_name`. Group by `gfeature_flag_<alias>_variant`. Use `gfeature_event_value` for the numeric value passed to `track`. |
 
 Use a stable `targetingKey` per user for percentage rollouts. To attribute a

@@ -14,7 +14,7 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 | 操作 | 预期结果 |
 | --- | --- |
-| 打开页面 | 页面显示「新版结账」，两次求值的 variant 都是 `on`。RUM adapter 对同一上下文、revision、flag 和 variant 去重，页面只显示一条 `gfeature_flag_exposure`。 |
+| 打开页面 | 页面显示「新版结账」，两次求值的 variant 都是 `on`。RUM adapter 对同一上下文、revision、flag 和 variant 去重，页面显示两条 `gfeature_flag_evaluation` 和一条 `gfeature_flag_exposure`。 |
 | 查看 Console | 两次求值分别产生 `gfeature.evaluate` span。约两秒后展开指标日志的 `dataPoints`，可查看 `gfeature.evaluations` 和 `gfeature.evaluation.duration`。 |
 | 点击「模拟结账完成」 | 页面追加一条 `gfeature_tracking`，其中 `gfeature_event_name` 为 `checkout_completed`，附带允许上报的 `currency` 和 `featureVariant`。下一个导出周期在 Console 可看到 `gfeature.tracking.events`。 |
 

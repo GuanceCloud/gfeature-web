@@ -1,5 +1,5 @@
 import { evaluate } from './evaluator.js';
-import { verifyIntegrity } from './integrity.js';
+import { verifyDeliveredIntegrity, verifyIntegrity } from './integrity.js';
 import { clone, normalizeSnapshot, validateJsonValue } from './schema.js';
 import { validateSnapshotShape } from './snapshot-shape.js';
 import { parseJsonObject } from './strict-json.js';
@@ -34,6 +34,11 @@ export class Snapshot {
 
   verify(keys: Record<string, TrustedKey>, requireSignature: boolean): Promise<void> {
     return verifyIntegrity(this.document, keys, requireSignature);
+  }
+
+  /** @internal */
+  verifyDeliveredIntegrity(keys: Record<string, TrustedKey>, requireSignature: boolean): Promise<void> {
+    return verifyDeliveredIntegrity(this.document, keys, requireSignature);
   }
 
   evaluate<T extends JsonValue>(flagKey: string, defaultValue: T, context: JsonObject = {}, now?: Date): Resolution<T> {

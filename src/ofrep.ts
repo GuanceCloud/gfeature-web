@@ -21,12 +21,21 @@ export interface BulkEvaluation {
   flags: Map<string, RemoteFlag>;
 }
 
+export class AuthorizationError extends Error {
+  constructor(readonly status: number) { super(`authorization denied (HTTP ${status})`); }
+}
+
+function checkAuthorization(status: number): void {
+  if (status === 401 || status === 403) throw new AuthorizationError(status);
+}
+
 export class OfrepClient {
   constructor(private readonly config: ResolvedConfig, private readonly transport: Transport, private readonly telemetry: Telemetry) {}
 
   async checkHealth(): Promise<void> {
     await this.telemetry.operation('gfeature.center.health_check', async () => {
       const response = await this.transport.request('GET', `${this.config.endpoint}/healthz`);
+      checkAuthorization(response.status);
       if (response.status < 200 || response.status >= 300) throw new Error(`health endpoint returned HTTP ${response.status}`);
     });
   }
@@ -36,6 +45,7 @@ export class OfrepClient {
       throw new Error('remote OFREP mode requires a non-empty targetingKey in OpenFeature context');
     }
     const response = await this.transport.request('POST', `${this.config.endpoint}/ofrep/v1/evaluate/flags`, { context });
+    checkAuthorization(response.status);
     if (response.status === 304) throw new Error('bulk evaluation returned unexpected HTTP 304');
     const result = parseObject(response);
     const errorCode = remoteErrorCode(result);

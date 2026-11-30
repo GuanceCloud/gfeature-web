@@ -8,9 +8,16 @@ export interface SnapshotCacheEntry {
   storedAt: number;
 }
 
+export interface SnapshotCacheInvalidation {
+  epoch: string;
+  emptyRevision: number;
+}
+
 export interface SnapshotCache {
   load(): Promise<SnapshotCacheEntry | undefined>;
-  save(payload: string, rejectedPayload?: string): Promise<void>;
+  save(payload: string, rejectedPayload?: string, validate?: (payload: string) => Promise<boolean>, expectedEpoch?: string): Promise<void>;
+  invalidation?(): SnapshotCacheInvalidation | undefined;
+  invalidate?(emptyRevision?: number): Promise<SnapshotCacheInvalidation>;
   clear?(): Promise<void>;
 }
 
@@ -47,32 +54,82 @@ export class BrowserStorageCache implements SnapshotCache {
     return new BrowserStorageCache(this.storage, project, environment, this.key + (token ? ':dataway:' : ':direct:') + credentialScope);
   }
 
+  invalidation(): SnapshotCacheInvalidation | undefined {
+    const raw = this.storage.getItem(`${this.key}:invalidation`);
+    if (raw !== null && (raw.length !== 32 || /[^0-9a-f]/.test(raw))) {
+      throw new Error('snapshot cache invalidation is invalid');
+    }
+    // The floor is authoritative even if a tab exited before it stored an epoch.
+    const floor = this.storage.getItem(`${this.key}:empty:hint`) === null ? 0 : this.emptyFloor();
+    return raw === null && floor === 0 ? undefined : this.invalidationState(raw, floor);
+  }
+
+  async invalidate(emptyRevision?: number): Promise<SnapshotCacheInvalidation> {
+    const previous = this.invalidation();
+    if (emptyRevision !== undefined && emptyRevision > 0) {
+      this.storage.setItem(`${this.key}:empty:hint`, '1');
+      this.storage.setItem(`${this.key}:empty:${emptyRevision}`, '1');
+      this.emptyFloor(emptyRevision);
+    }
+    const epoch = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    this.storage.setItem(`${this.key}:invalidation`, epoch);
+    this.clearNamespace(this.cacheKey(previous));
+    // Another tab may advance the epoch before this tab finishes.
+    return this.invalidationState(epoch, this.emptyFloor());
+  }
+
+  private invalidationState(epoch: string | null, floor: number): SnapshotCacheInvalidation {
+    return { epoch: `${epoch ?? 'empty'}:${floor}`, emptyRevision: floor };
+  }
+
+  private emptyFloor(pruneBefore = 0): number {
+    const prefix = `${this.key}:empty:`;
+    let revision = 0;
+    for (const key of this.storageKeys()) {
+      if (!key.startsWith(prefix)) continue;
+      const suffix = key.slice(prefix.length);
+      if (!suffix || /[^0-9]/.test(suffix)) continue;
+      const candidate = Number(suffix);
+      if (!Number.isSafeInteger(candidate) || candidate <= 0) continue;
+      revision = Math.max(revision, candidate);
+      if (candidate < pruneBefore) this.storage.removeItem(key);
+    }
+    return revision;
+  }
+
   async load(): Promise<SnapshotCacheEntry | undefined> {
+    const invalidation = this.invalidation();
+    const cacheKey = this.cacheKey(invalidation);
     for (let attempt = 0; attempt < 32; attempt++) {
-      const loaded = this.loadOnce();
+      const loaded = this.loadOnce(cacheKey);
       if (loaded === CACHE_CHANGED) continue;
-      if (loaded) this.publishVersion(loaded.payload, fingerprint(loaded.payload), loaded.storedAt, false);
+      if (this.invalidation()?.epoch !== invalidation?.epoch) return undefined;
+      if (loaded && invalidation && fingerprint(loaded.payload).revision <= invalidation.emptyRevision) return undefined;
+      if (loaded) {
+        try { this.publishVersion(cacheKey, loaded.payload, fingerprint(loaded.payload), loaded.storedAt, false); }
+        catch { /* Best-effort legacy anchor; allow reads on full or read-only storage. */ }
+      }
       return loaded;
     }
     throw new Error('cached snapshot kept changing while it was read');
   }
 
-  private loadOnce(): SnapshotCacheEntry | undefined | typeof CACHE_CHANGED {
-    const versions = this.versionKeys();
+  private loadOnce(cacheKey: string): SnapshotCacheEntry | undefined | typeof CACHE_CHANGED {
+    const versions = this.versionKeys(cacheKey);
     let versioned: SnapshotCacheEntry | undefined;
     let conflict: BrowserCacheConflictError | undefined;
     if (versions.length) {
-      const revision = Math.max(...versions.map((entry) => entry.revision));
+      const revision = maxRevision(versions);
       const newest = versions.filter((entry) => entry.revision === revision);
       if (newest.length !== 1) conflict = new BrowserCacheConflictError(revision);
       else {
         versioned = this.loadKey(newest[0]!.key, newest[0]!.fingerprint, revision);
         if (!versioned) return CACHE_CHANGED;
-        if (!this.selectionCurrent(newest[0]!)) return CACHE_CHANGED;
+        if (!this.selectionCurrent(cacheKey, newest[0]!)) return CACHE_CHANGED;
       }
     }
     let legacy: SnapshotCacheEntry | undefined;
-    try { legacy = this.loadKey(this.key); }
+    try { legacy = this.loadKey(cacheKey); }
     catch (error) { if (!versioned && !conflict) throw error; }
     if (conflict) {
       if (legacy && fingerprint(legacy.payload).revision > conflict.revision) return legacy;
@@ -98,41 +155,57 @@ export class BrowserStorageCache implements SnapshotCache {
     return { payload: envelope.payload, storedAt };
   }
 
-  async save(payload: string, rejectedPayload?: string): Promise<void> {
+  async save(payload: string, rejectedPayload?: string, validate?: (payload: string) => Promise<boolean>, expectedEpoch?: string): Promise<void> {
     const candidate = fingerprint(payload);
-    this.pruneRejectedEntries(rejectedPayload);
+    const invalidation = this.invalidation();
+    if (invalidation?.epoch !== expectedEpoch || candidate.revision <= (invalidation?.emptyRevision ?? 0)) {
+      throw new Error('snapshot cache write was superseded by invalidation');
+    }
+    const cacheKey = this.cacheKey(invalidation);
+    await this.pruneRejectedEntries(cacheKey, rejectedPayload, validate);
     let existing: SnapshotCacheEntry | undefined;
     try {
       existing = await this.load();
     } catch (error) {
       if (!(error instanceof BrowserCacheConflictError) || candidate.revision <= error.revision) throw error;
     }
+    if (this.invalidation()?.epoch !== invalidation?.epoch) throw new Error('snapshot cache was invalidated while saving');
     if (existing) {
       const current = fingerprint(existing.payload);
       if (current.revision > candidate.revision) return;
       if (current.revision === candidate.revision) {
         if (current.value !== candidate.value) throw new BrowserCacheConflictError(candidate.revision);
-        this.publishVersion(payload, candidate, existing.storedAt);
+        this.publishVersion(cacheKey, payload, candidate, existing.storedAt);
         return;
       }
     }
-    this.publishVersion(payload, candidate, Date.now());
+    this.publishVersion(cacheKey, payload, candidate, Date.now());
   }
 
   private publishVersion(
+    cacheKey: string,
     payload: string,
     candidate: { revision: number; value: string },
     storedAt: number,
     prune = true,
   ): void {
     const envelope: StoredEnvelope = { version: 1, storedAt, payload };
-    const versionKey = `${this.versionPrefix()}${candidate.revision}:${candidate.value}`;
+    const versionKey = `${this.versionPrefix(cacheKey)}${candidate.revision}:${candidate.value}`;
     const ageKey = `${versionKey}:age:${Math.floor(storedAt)}`;
-    if (this.storage.getItem(ageKey) === null) this.storage.setItem(ageKey, '1');
-    if (this.storage.getItem(versionKey) === null) this.storage.setItem(versionKey, JSON.stringify(envelope));
+    let createdAge = false;
+    if (this.storage.getItem(ageKey) === null) {
+      this.storage.setItem(ageKey, '1');
+      createdAge = true;
+    }
+    try {
+      if (this.storage.getItem(versionKey) === null) this.storage.setItem(versionKey, JSON.stringify(envelope));
+    } catch (error) {
+      if (createdAge) this.storage.removeItem(ageKey);
+      throw error;
+    }
     // load() can anchor a legacy payload before the provider verifies its signature.
     if (!prune) return;
-    const versions = this.versionKeys();
+    const versions = this.versionKeys(cacheKey);
     const obsolete = new Set(versions.filter((entry) => entry.revision < candidate.revision).map((entry) => entry.key));
     for (const key of obsolete) this.storage.removeItem(key);
     for (const key of this.storageKeys()) {
@@ -142,15 +215,33 @@ export class BrowserStorageCache implements SnapshotCache {
   }
 
   async clear(): Promise<void> {
+    this.clearNamespace(this.cacheKey(this.invalidation()));
     this.storage.removeItem(this.key);
-    for (const key of this.storageKeys()) if (key.startsWith(this.versionPrefix())) this.storage.removeItem(key);
+    const directPrefix = `${this.key}:direct:`;
+    const datawayPrefix = `${this.key}:dataway:`;
+    for (const key of this.storageKeys()) {
+      if (key.startsWith(this.versionPrefix(this.key))) this.storage.removeItem(key);
+      const prefix = [directPrefix, datawayPrefix].find((value) => key.startsWith(value));
+      if (!prefix) continue;
+      // A scoped key starts with the digest, encoded project and encoded environment.
+      // Keep the authorization marker and empty floor when clearing its payloads.
+      const kind = key.slice(prefix.length).split(':', 4)[3];
+      if (kind !== 'invalidation' && kind !== 'empty') this.storage.removeItem(key);
+    }
   }
 
-  private pruneRejectedEntries(rejectedPayload?: string): void {
-    for (const version of this.versionKeys()) {
+  private clearNamespace(cacheKey: string): void {
+    this.storage.removeItem(cacheKey);
+    for (const key of this.storageKeys()) if (key.startsWith(this.versionPrefix(cacheKey))) this.storage.removeItem(key);
+  }
+
+  private async pruneRejectedEntries(cacheKey: string, rejectedPayload?: string, validate?: (payload: string) => Promise<boolean>): Promise<void> {
+    for (const version of this.versionKeys(cacheKey)) {
       try {
         const entry = this.loadKey(version.key, version.fingerprint, version.revision);
-        if (entry && entry.payload === rejectedPayload) this.removeRejectedEntry(version.key, true);
+        if (entry && (entry.payload === rejectedPayload || (validate && !(await validate(entry.payload))))) {
+          this.removeRejectedEntry(version.key, true);
+        }
       }
       catch (error) {
         if (!(error instanceof SnapshotCacheRejectedError)) throw error;
@@ -158,12 +249,14 @@ export class BrowserStorageCache implements SnapshotCache {
       }
     }
     try {
-      const entry = this.loadKey(this.key);
-      if (entry && entry.payload === rejectedPayload) this.removeRejectedEntry(this.key, false);
+      const entry = this.loadKey(cacheKey);
+      if (entry && (entry.payload === rejectedPayload || (validate && !(await validate(entry.payload))))) {
+        this.removeRejectedEntry(cacheKey, false);
+      }
     }
     catch (error) {
       if (!(error instanceof SnapshotCacheRejectedError)) throw error;
-      this.removeRejectedEntry(this.key, false);
+      this.removeRejectedEntry(cacheKey, false);
     }
   }
 
@@ -174,10 +267,14 @@ export class BrowserStorageCache implements SnapshotCache {
     for (const storedKey of this.storageKeys()) if (storedKey.startsWith(prefix)) this.storage.removeItem(storedKey);
   }
 
-  private versionPrefix(): string { return `${this.key}:revision:`; }
+  private cacheKey(invalidation: SnapshotCacheInvalidation | undefined): string {
+    return invalidation ? `${this.key}:epoch:${invalidation.epoch}` : this.key;
+  }
 
-  private versionKeys(): Array<{ key: string; revision: number; fingerprint: string }> {
-    const prefix = this.versionPrefix();
+  private versionPrefix(cacheKey: string): string { return `${cacheKey}:revision:`; }
+
+  private versionKeys(cacheKey: string): Array<{ key: string; revision: number; fingerprint: string }> {
+    const prefix = this.versionPrefix(cacheKey);
     const result: Array<{ key: string; revision: number; fingerprint: string }> = [];
     for (let index = 0; index < this.storage.length; index++) {
       const key = this.storage.key(index);
@@ -202,10 +299,10 @@ export class BrowserStorageCache implements SnapshotCache {
     return oldest;
   }
 
-  private selectionCurrent(selected: { key: string; revision: number; fingerprint: string }): boolean {
-    const versions = this.versionKeys();
+  private selectionCurrent(cacheKey: string, selected: { key: string; revision: number; fingerprint: string }): boolean {
+    const versions = this.versionKeys(cacheKey);
     if (!versions.length) return false;
-    const revision = Math.max(...versions.map((entry) => entry.revision));
+    const revision = maxRevision(versions);
     const newest = versions.filter((entry) => entry.revision === revision);
     return newest.length === 1 && newest[0]!.key === selected.key && newest[0]!.fingerprint === selected.fingerprint;
   }
@@ -213,6 +310,14 @@ export class BrowserStorageCache implements SnapshotCache {
   private storageKeys(): string[] {
     return Array.from({ length: this.storage.length }, (_, index) => this.storage.key(index)).filter((key): key is string => key !== null);
   }
+}
+
+function maxRevision(versions: Array<{ revision: number }>): number {
+  let highest = 0;
+  for (const entry of versions) {
+    if (entry.revision > highest) highest = entry.revision;
+  }
+  return highest;
 }
 
 function newestEntry(versioned: SnapshotCacheEntry | undefined, legacy: SnapshotCacheEntry | undefined): SnapshotCacheEntry | undefined {

@@ -245,18 +245,26 @@ export function bindComposite(provider: MultiProvider, bridge: GuanceRumBridge |
   if (existing) return;
   compositeMembers.set(provider, members);
 
+  // An application after hook can reject a selected result. OpenFeature then
+  // replaces its flagMetadata but preserves this invocation's hook context.
+  const selected = new WeakMap<HookContext, object>();
   const finalHook: Hook = {
+    after(context, details) {
+      if (context.providerMetadata === provider.metadata) selected.set(context, details.flagMetadata);
+    },
     finally(context, details) {
       // A separately bound inner composite also runs this hook for its candidate.
       if (context.providerMetadata !== provider.metadata) return;
-      const source = details.errorCode ? undefined : resolutionSource.get(details.flagMetadata);
-      const winner = details.errorCode ? undefined : resolutionOwners.get(details.flagMetadata) ??
-        (source ? [...members].find(member => member.exposureAlias(context.flagKey)) : undefined);
+      const selectedMetadata = selected.get(context);
+      const metadata = selectedMetadata ?? details.flagMetadata;
+      const source = resolutionSource.get(metadata);
+      const winner = resolutionOwners.get(metadata) ??
+        (source ? [...members].find(member => member.exposureAlias(context.flagKey)) ?? members.values().next().value : undefined);
       for (const member of members) {
         if (member !== winner) member.clearFlag(context);
       }
-      if (winner && members.has(winner)) winner.recordExposure(context, details, source);
-      else if (details.errorCode) members.values().next().value?.recordExposure(context, details);
+      if (winner && members.has(winner)) winner.recordEvaluation(context, details, source);
+      else if (details.errorCode && !selectedMetadata) members.values().next().value?.recordEvaluation(context, details);
     },
   };
   // The native provider returns a new hook array on every read. Install the
@@ -299,7 +307,7 @@ export class GuanceRumBridge {
       finally: (context, details) => {
         observeDomain(context.clientMetadata.domain);
         if (context.providerMetadata === metadata) {
-          this.recordExposure(context, details);
+          this.recordEvaluation(context, details);
           return;
         }
         resolutionOwners.set(details.flagMetadata, this);
@@ -378,15 +386,26 @@ export class GuanceRumBridge {
     }
   }
 
-  recordExposure(context: HookContext, details: EvaluationDetails<FlagValue>, source = this.diagnostics): void {
+  recordEvaluation(context: HookContext, details: EvaluationDetails<FlagValue>, source = this.diagnostics): void {
+    let evaluationContext: JsonObject | undefined;
+    try { evaluationContext = contextObject(context.context); }
+    catch { /* Invalid contexts still count as evaluation attempts. */ }
+    const diagnostics = source(evaluationContext);
+    const resultRevision = details.flagMetadata?.['gfeature.snapshot_revision'];
+    const revision = typeof resultRevision === 'number' ? resultRevision : diagnostics.revision;
+    this.call('add evaluation action', () => this.config.client.addAction('gfeature_flag_evaluation', {
+      ...commonContext(diagnostics), ...this.maskGlobals(),
+      gfeature_revision: revision,
+      gfeature_flag_key: context.flagKey,
+      gfeature_outcome: details.errorCode ? 'error' : 'success',
+      gfeature_variant: details.errorCode ? '' : details.variant ?? '',
+    }));
     if (details.errorCode) {
-      this.recordEvaluationError(context, details.errorMessage ?? details.errorCode);
+      this.recordEvaluationError(context, details.errorMessage ?? details.errorCode, diagnostics);
       return;
     }
     const alias = this.exposureAlias(context.flagKey);
-    if (!alias) return;
-    const evaluationContext = contextObject(context.context);
-    const diagnostics = source(evaluationContext);
+    if (!alias || !evaluationContext) return;
     this.rollRevision(this.diagnostics().revision);
     const variant = details.variant;
     if (variant === undefined) { this.clearFlag(context); return; }
@@ -399,14 +418,12 @@ export class GuanceRumBridge {
     const rule = details.flagMetadata?.['gfeature.rule_id'];
     const mayHaveRule = reason === 'TARGETING_MATCH' || reason === 'SPLIT' || (diagnostics.mode === 'remote_ofrep' && reason !== 'STATIC');
     const ruleId = mayHaveRule && typeof rule === 'string' ? rule : undefined;
-    const resultRevision = details.flagMetadata['gfeature.snapshot_revision'];
-    const revision = typeof resultRevision === 'number' ? resultRevision : diagnostics.revision;
     const exposures = this.shared.exposures;
     // The center exposes local DEFAULT as OFREP STATIC and failed prerequisites as TARGETING_MATCH.
     let outcome = reason;
     if (diagnostics.mode === 'remote_ofrep') {
       if (reason === 'STATIC') outcome = 'DEFAULT';
-      if (reason === 'TARGETING_MATCH' && details.flagMetadata['gfeature.prerequisite_flag']) outcome = 'PREREQUISITE_FAILED';
+      if (reason === 'TARGETING_MATCH' && details.flagMetadata?.['gfeature.prerequisite_flag']) outcome = 'PREREQUISITE_FAILED';
     }
     const id = JSON.stringify([diagnostics.project, diagnostics.environment, subject, revision, context.flagKey, variant, outcome, ruleId]);
     const contextKey = `gfeature_flag_${alias}_variant`;
@@ -452,15 +469,12 @@ export class GuanceRumBridge {
     }
   }
 
-  private recordEvaluationError(context: HookContext, error: unknown): void {
+  private recordEvaluationError(context: HookContext, error: unknown, diagnostics: Diagnostics): void {
     this.clearFlag(context);
     const addError = this.config.client.addError;
     if (!this.config.reportEvaluationErrors || !addError) return;
-    let evaluationContext: JsonObject | undefined;
-    try { evaluationContext = contextObject(context.context); }
-    catch { /* Invalid contexts have no remote cache entry. */ }
     this.call('add evaluation error', () => addError.call(this.config.client, asError(error), {
-      ...commonContext(this.diagnostics(evaluationContext)),
+      ...commonContext(diagnostics),
       gfeature_flag_key: context.flagKey,
     }));
   }

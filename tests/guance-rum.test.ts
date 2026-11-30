@@ -1,3 +1,4 @@
+import { withChecksum } from './checksum.js';
 import assert from 'node:assert/strict';
 import { InMemoryMetricExporter, AggregationTemporality, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { readFile } from 'node:fs/promises';
@@ -25,6 +26,8 @@ test('official @cloudcare/browser-rum client satisfies the adapter contract', ()
 class RumMock implements GuanceRumClient {
   readonly context = new Map<string, unknown>();
   readonly removed: string[] = [];
+  readonly evaluations: Array<Record<string, unknown>> = [];
+  // Exposure and tracking assertions check their own deduplication and order.
   readonly actions: Array<{ name: string; context: Record<string, unknown> }> = [];
   readonly errors: Array<{ error: Error; context: Record<string, unknown> }> = [];
   actionAttempts = 0;
@@ -39,7 +42,9 @@ class RumMock implements GuanceRumClient {
   addAction(name: string, context: Record<string, unknown> = {}): void {
     this.actionAttempts++;
     if (this.failActions) throw new Error('RUM unavailable');
-    this.actions.push({ name, context: { ...Object.fromEntries(this.context), ...context } });
+    const payload = { ...Object.fromEntries(this.context), ...context };
+    if (name === 'gfeature_flag_evaluation') this.evaluations.push(payload);
+    else this.actions.push({ name, context: payload });
   }
   addError(error: Error, context: Record<string, unknown> = {}): void { this.errors.push({ error, context }); }
 }
@@ -73,6 +78,7 @@ for (const [primaryUsesRum, backupUsesRum] of [[true, true], [true, false], [fal
       await OpenFeature.clearProviders();
       assert.deepEqual(rum.actions.map(a => [a.name, a.context.gfeature_flag_checkout_variant]),
         primaryUsesRum || backupUsesRum ? [['gfeature_flag_exposure', 'B'], ['gfeature_tracking', 'B']] : []);
+      assert.deepEqual(rum.evaluations.map(a => a.gfeature_variant), primaryUsesRum || backupUsesRum ? ['B', 'B'] : []);
       assert.deepEqual(handled, ['paid']);
       await meterProvider.forceFlush();
       const counts = exporter.getMetrics().flatMap(r => r.scopeMetrics.flatMap(s => s.metrics))
@@ -133,13 +139,13 @@ for (const strategy of ['first', 'compare']) {
   test(`MultiProvider ${strategy} reports only the selected exposure and counts each payment once`, async () => {
     const rum = new RumMock();
     const handled: string[] = [];
-    const makeProvider = (variant: string) => new GFeatureWebProvider({
-      project: 'shop', environment: 'test', initialSnapshot: checkoutSnapshot('shop', variant),
+    const makeProvider = (project: string, variant: string) => new GFeatureWebProvider({
+      project, environment: 'test', initialSnapshot: checkoutSnapshot(project, variant),
       guanceRum: { client: rum, exposureFlags: { checkout: 'checkout' } },
       trackingHandler: () => { handled.push(variant); },
     });
-    const a = makeProvider('A');
-    const b = makeProvider('B');
+    const a = makeProvider('shop', 'A');
+    const b = makeProvider('offers', 'B');
     try {
       await OpenFeature.setContext({ targetingKey: 'buyer' });
       await OpenFeature.setProviderAndWait(new MultiProvider([{ name: 'a', provider: a }, { name: 'b', provider: b }],
@@ -150,6 +156,9 @@ for (const strategy of ['first', 'compare']) {
       assert.equal(rejected.value, 'fallback');
       assert.equal(rum.actions.length, 0);
       assert.equal(c.getStringDetails('checkout', '').variant, winner);
+      const winningProject = strategy === 'compare' ? 'offers' : 'shop';
+      assert.deepEqual(rum.evaluations.map(a => [a.gfeature_project, a.gfeature_outcome, a.gfeature_variant]),
+        [[winningProject, 'error', ''], [winningProject, 'success', winner]]);
       c.track('paid', { value: 99 });
       c.track('paid', { value: 99 });
       await OpenFeature.close();
@@ -177,6 +186,7 @@ for (const separateBinding of [false, true]) {
       assert.equal(rejected.value, '?');
       assert.equal(rum.actions.length, 0);
       for (let i = 0; i < 2; i++) assert.equal(client.getStringDetails('checkout', '?').variant, 'A');
+      assert.deepEqual(rum.evaluations.map(a => a.gfeature_variant), ['', 'A', 'A']);
       client.track('paid');
       await OpenFeature.clearProviders();
       assert.deepEqual(rum.actions.map(a => [a.name, a.context.gfeature_flag_checkout_variant]),
@@ -267,7 +277,7 @@ test('Guance RUM integration syncs context, deduplicates exposures, and bridges 
     async fetch() {
       snapshotRequests++;
       if (snapshotRequests === 1) return new Response(null, { status: 304 });
-      return new Response(JSON.stringify(refreshedSnapshot), { status: 200 });
+      return new Response(JSON.stringify(withChecksum(refreshedSnapshot)), { status: 200 });
     },
   };
   const rum = new RumMock();
@@ -310,9 +320,9 @@ test('Guance RUM integration syncs context, deduplicates exposures, and bridges 
 
     const exposures = () => rum.actions.filter((action) => action.name === 'gfeature_flag_exposure');
     assert.equal(exposures().length, 1);
-    assert.equal(rum.actionAttempts, 2);
+    assert.equal(rum.actionAttempts, 5);
     assert.equal(rum.context.get('gfeature_flag_rollout_variant'), 'on');
-    assert.equal(warnings.length, 1);
+    assert.equal(warnings.length, 2);
 
     client.track('checkout_completed', { value: 42, currency: 'USD', privateNote: 'do-not-send' });
     const tracking = rum.actions.find((action) => action.name === 'gfeature_tracking');
@@ -331,7 +341,7 @@ test('Guance RUM integration syncs context, deduplicates exposures, and bridges 
     client.getBooleanDetails('rollout', false);
     assert.equal(exposures().length, 2);
     assert.equal(rum.context.has('gfeature_flag_rollout_variant'), true);
-    assert.equal(warnings.length, 2);
+    assert.equal(warnings.length, 3);
 
     await OpenFeature.setContext({ targetingKey: 'user-3' });
     assert.equal(rum.context.has('gfeature_flag_rollout_variant'), false);
@@ -399,7 +409,7 @@ for (const mode of [Mode.LocalSnapshot, Mode.RemoteOfrep]) {
       disableSse: true, disableRemoteHealthCheck: true, telemetry: { disabled: true },
       transport: { async fetch() {
         if (!online) return Response.json({}, { status: 503 });
-        return Response.json(mode === Mode.LocalSnapshot ? checkoutSnapshot('shop', 'B') : {
+        return Response.json(mode === Mode.LocalSnapshot ? withChecksum(checkoutSnapshot('shop', 'B')) : {
           metadata: { revision: 1 }, flags: [{ key: 'checkout', value: 'new', variant: 'B',
             reason: 'SPLIT', metadata: { 'gfeature.rule_id': 'experiment' } }],
         });
@@ -546,7 +556,7 @@ test('checkout keeps its exposure through a failed refresh and attributes paymen
     assert.equal(client.getStringDetails('checkout', '').variant, 'A');
     client.track('paid', { value: 19 });
 
-    respond = () => Response.json({ ...checkoutSnapshot('shop', 'B'), revision: 2 });
+    respond = () => Response.json(withChecksum({ ...checkoutSnapshot('shop', 'B'), revision: 2 }));
     await provider.refresh();
     client.track('paid', { value: 5 });
     assert.equal(client.getStringDetails('checkout', '').variant, 'B');
@@ -611,7 +621,7 @@ test('a MultiProvider child opting out of payments lets an enabled child report'
 
 test('switching to fallback and recovering keeps a single exposure for the same assignment', async () => {
   const rum = new RumMock();
-  const options = { project: 'shop', environment: 'test', initialSnapshot: checkoutSnapshot('shop', 'B'),
+  const options = { project: 'shop', environment: 'test', initialSnapshot: { ...checkoutSnapshot('shop', 'B'), etag: 'snapshot-1' },
     guanceRum: { client: rum, exposureFlags: { checkout: 'checkout' } } };
   let healthy = true;
   const primary = new GFeatureWebProvider({ ...options, endpoint: 'https://flags.test', disableSse: true,
@@ -670,6 +680,27 @@ function shopProvider(rum: RumMock, variant: string, config: Partial<Constructor
   return new GFeatureWebProvider({ project, environment: 'test', initialSnapshot: checkoutSnapshot(project, variant),
     guanceRum: { client: rum, exposureFlags: { checkout: 'checkout' } }, ...config });
 }
+
+test('RUM counts each final SDK read, including unlisted flags and errors, without exposing targeting data', async () => {
+  const rum = new RumMock();
+  const provider = shopProvider(rum, 'B', { guanceRum: { client: rum } });
+  try {
+    await OpenFeature.setProviderAndWait('counts', provider, { targetingKey: 'private-buyer' });
+    const c = OpenFeature.getClient('counts');
+    assert.equal(rum.evaluations.length, 0);
+    c.getStringDetails('checkout', '');
+    c.getStringValue('checkout', '');
+    c.getBooleanValue('checkout', false);
+    c.getNumberValue('absent', -1);
+    assert.deepEqual(rum.evaluations.map(a =>
+      [a.gfeature_project, a.gfeature_environment, a.gfeature_flag_key, a.gfeature_variant, a.gfeature_outcome, a.gfeature_revision]), [
+      ['shop', 'test', 'checkout', 'B', 'success', 1], ['shop', 'test', 'checkout', 'B', 'success', 1],
+      ['shop', 'test', 'checkout', '', 'error', 1], ['shop', 'test', 'absent', '', 'error', 1],
+    ]);
+    assert.equal(rum.actions.length, 0);
+    assert.equal(JSON.stringify(rum.evaluations).includes('private-buyer'), false);
+  } finally { await OpenFeature.clearProviders(); }
+});
 
 test('a primary without RUM uses the backup allowing the flag in either order', async () => {
   for (const checkoutFirst of [false, true]) {
@@ -951,7 +982,7 @@ test('local DEFAULT and OFREP STATIC for the same control deduplicate across fai
   const rum = new RumMock(), snapshot = checkoutSnapshot('shop', 'B');
   let healthy = true;
   const primary = shopProvider(rum, 'B', { endpoint: 'https://flags.test', disableSse: true, maxStaleMs: 1,
-    initialSnapshot: { ...snapshot, flags: { checkout: { ...snapshot.flags.checkout, rules: [] } } },
+    initialSnapshot: { ...snapshot, etag: 'snapshot-1', flags: { checkout: { ...snapshot.flags.checkout, rules: [] } } },
     transport: { fetch: async () => new Response(null, { status: healthy ? 304 : 503 }) } });
   const backup = remoteCheckout(rum, () => 'A', 'STATIC');
   try {
@@ -1458,7 +1489,7 @@ test('an equal binding keeps the exposure, and a failed binding can retry the sa
   } finally { await OpenFeature.clearProviders(); }
 });
 
-test('independent remote bindings can complete out of revision order', { timeout: 2500 }, async () => {
+test('a late lower revision cannot install into an independent binding', { timeout: 2500 }, async () => {
   const entered = latch(), release = latch();
   const provider = new GFeatureWebProvider({
     project: 'shop', environment: 'test', endpoint: 'https://flags.test',
@@ -1477,8 +1508,8 @@ test('independent remote bindings can complete out of revision order', { timeout
     await OpenFeature.setProviderAndWait('phone', provider, { targetingKey: 'fast' });
     assert.equal(OpenFeature.getClient('phone').getStringDetails('checkout', '').variant, 'A');
     release.open();
-    await slow;
-    assert.equal(OpenFeature.getClient('desk').getStringDetails('checkout', '').variant, 'B');
+    await assert.rejects(slow, /revision regressed/);
+    assert.equal(OpenFeature.getClient('desk').getStringDetails('checkout', 'fallback').value, 'fallback');
     assert.equal(provider.diagnostics().revision, 2);
     assert.equal(provider.diagnostics().etag, '2');
     await assert.rejects(provider.refresh(), /revision regressed/);

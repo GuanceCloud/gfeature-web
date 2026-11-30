@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { withChecksum } from './checksum.js';
 import { resolveConfig } from '../src/config.js';
 import {
   GFeatureWebProvider,
@@ -64,7 +65,7 @@ test('web revision guard blocks replay and durable-store failure', async () => {
 test('web revision guard advances before a cached snapshot is installed', async () => {
   const data = await snapshot(4, 4);
   const cache: SnapshotCache = {
-    async load() { return { payload: JSON.stringify(data), storedAt: Date.now() }; },
+    async load() { return { payload: JSON.stringify(withChecksum(data)), storedAt: Date.now() }; },
     async save() {},
   };
   const guard = new MemoryGuard();

@@ -6,6 +6,13 @@ export function canonicalize(value: JsonValue): string {
     if (!Number.isFinite(value)) throw new Error('JCS does not support non-finite numbers');
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (let index = 0; index < value.length; index++) {
+      if (!(index in value)) throw new Error('JCS does not support sparse arrays');
+      items.push(canonicalize(value[index]!));
+    }
+    return `[${items.join(',')}]`;
+  }
   return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(value[key]!)}`).join(',')}}`;
 }

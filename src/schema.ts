@@ -167,7 +167,10 @@ function validateJsonValueAt(value: unknown, path: string, depth: number, active
     active.add(value);
     try {
       if (Array.isArray(value)) {
-        value.forEach((entry, index) => validateJsonValueAt(entry, `${path}[${index}]`, depth + 1, active, work, allowDate));
+        for (let index = 0; index < value.length; index++) {
+          if (!(index in value)) throw new Error(`${path}[${index}] is a sparse array hole`);
+          validateJsonValueAt(value[index], `${path}[${index}]`, depth + 1, active, work, allowDate);
+        }
       } else {
         for (const [key, entry] of Object.entries(value)) {
           if (!isUnicodeScalarString(key)) throw new Error(`${path} contains an invalid Unicode object key`);

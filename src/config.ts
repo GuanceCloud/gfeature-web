@@ -70,6 +70,9 @@ export interface ResolvedConfig extends Required<Pick<GFeatureWebConfig,
 const consoleLogger: GFeatureLogger = console;
 
 export function resolveConfig(input: GFeatureWebConfig): ResolvedConfig {
+  if (input.requireSignedSnapshots || Object.keys(input.trustedSigningKeys ?? {}).length) {
+    throw new Error('snapshot signing is disabled');
+  }
   if (input.initialSnapshot) validateJsonValue(input.initialSnapshot, 'initial snapshot');
   const config: ResolvedConfig = {
     ...(input.applicationId ? { applicationId: input.applicationId } : {}),
@@ -121,6 +124,10 @@ export function resolveProviderConfig(input: GFeatureWebConfig): ResolvedConfig 
 
 function validateConfig(config: ResolvedConfig): void {
   if (!config.project || !config.environment) throw new Error('project and environment are required');
+  if (config.project === '.' || config.project === '..' || /[\r\n\0]/.test(config.project) ||
+      config.environment === '.' || config.environment === '..' || /[\r\n\0]/.test(config.environment)) {
+    throw new Error('project and environment must not be dot segments or contain control characters');
+  }
   if (!Object.values(Mode).includes(config.mode)) throw new Error(`unsupported provider mode ${config.mode}`);
   for (const [name, value] of Object.entries({
     timeoutMs: config.timeoutMs,

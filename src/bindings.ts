@@ -338,7 +338,7 @@ function installBindings(): void {
   OpenFeature.setProvider = (...args: Binding) => {
     const api = set(...prepare(args));
     for (const binding of following(args)) set(...binding);
-    void Promise.all(reconcileInherited(args));
+    void Promise.all(reconcileInherited(args)).catch(() => undefined);
     return api;
   };
 }

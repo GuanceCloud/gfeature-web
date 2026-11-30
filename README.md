@@ -5,20 +5,21 @@ Browser provider for the official `@openfeature/web-sdk`.
 To send flag exposures and business actions to a Guance RUM application,
 initialize RUM before registering the GFeature Provider. You can initialize
 RUM in the browser entry point or use Beacon Rumable to load it. For flag
-evaluation alone, use the [local example](#read-your-first-flag).
+evaluation alone, choose [local snapshot](#read-your-first-flag) or [remote OFREP](#remote-ofrep-mode).
 
 - [Connect GFeature to Guance RUM](#observability-cloud-rum)
 - [Load the RUM SDK with Beacon Rumable](#use-a-rum-sdk-loaded-by-beacon-rumable)
-- [Try a local mock](#read-your-first-flag)
+- [Evaluate a flag locally against the mock](#read-your-first-flag)
+- [Evaluate a flag remotely through DataWay](#remote-ofrep-mode)
 
 ## Observability Cloud RUM
 
 ### Install GFeature, OpenFeature, and the Guance RUM SDK
 
-Install the published provider and its browser SDKs:
+Stable releases start at `0.3.0`. Once that version is available on npm, install it alongside the browser SDKs.
 
 ```bash
-npm install @cloudcare/gfeature-web @openfeature/web-sdk @cloudcare/browser-rum
+npm install @cloudcare/gfeature-web@0.3.0 @openfeature/web-sdk @cloudcare/browser-rum
 ```
 
 To test the build from this checkout, use the tarball below. From the
@@ -59,7 +60,7 @@ stable ID for `currentUser.id`.
 ```ts
 import { datafluxRum } from '@cloudcare/browser-rum';
 import { OpenFeature } from '@openfeature/web-sdk';
-import { GFeatureWebProvider } from '@cloudcare/gfeature-web';
+import { GFeatureWebProvider, Mode } from '@cloudcare/gfeature-web';
 
 const applicationId = '<RUM_APP_ID>';
 const clientToken = '<BROWSER_CLIENT_TOKEN>';
@@ -76,11 +77,12 @@ datafluxRum.init({
 });
 
 const provider = new GFeatureWebProvider({
-  endpoint: '<GFEATURE_DATAWAY_URL>',
+  endpoint: '<YOUR_DATAWAY_BASE_URL>',
+  mode: Mode.RemoteOfrep,
   applicationId,
   clientToken,
-  project: 'checkout',
-  environment: 'production',
+  project: '<YOUR_WORKSPACE_UUID>',
+  environment: '<YOUR_ENVIRONMENT_KEY>',
   guanceRum: {
     client: datafluxRum,
     exposureFlags: { 'checkout.v2': 'checkout_v2' },
@@ -176,6 +178,16 @@ Actions and reported evaluation errors.
 | `gfeature_revision` | Numeric revision of the loaded configuration |
 | `gfeature_snapshot_source` | `initial`, `cache`, `endpoint`, `remote`, or an empty string before a source is known |
 | `gfeature_flag_<alias>_variant` | Last evaluated variant for a flag in `exposureFlags`. For example, the alias `checkout_v2` produces `gfeature_flag_checkout_v2_variant`. |
+
+With `guanceRum.client` configured, the SDK sends one **evaluation Action**
+(`gfeature_flag_evaluation`) for each final OpenFeature read, including repeated
+reads of the same flag, flags outside `exposureFlags`, and errors. Each action
+includes the provider fields above, `gfeature_flag_key`, `gfeature_outcome`
+(`success` or `error`) and `gfeature_variant` (an empty string for an error
+or a result without a variant). A MultiProvider reports the selected GFeature
+result once. Reading the remote batch into the SDK cache emits no evaluation
+action. An application calling an SDK getter to warm up its own cache counts
+as a read. The SDK omits the targeting key, evaluation context and flag value.
 
 **Exposure Action** defaults to `gfeature_flag_exposure`. Set
 `exposureActionName` to customize the Action name.
@@ -275,7 +287,8 @@ the payment value and the user's assigned variants.
 
 ## Read your first flag
 
-Use this local check to verify flag evaluation against the bundled mock.
+This example downloads the bundled mock's snapshot and evaluates `demo.enabled` in the browser.
+Set `endpoint` to the HTTP origin where you started the mock.
 For Guance, follow the [RUM integration](#observability-cloud-rum) above.
 
 Start the [local mock center](docs/sdk-setup.md#start-the-local-mock) in a separate
@@ -292,21 +305,25 @@ Save this as `.test-dist/quickstart/main.ts` in the SDK root:
 
 ```ts
 import { OpenFeature } from '@openfeature/web-sdk';
-import { GFeatureWebProvider } from '@cloudcare/gfeature-web';
+import { GFeatureWebProvider, Mode } from '@cloudcare/gfeature-web';
 
 const provider = new GFeatureWebProvider({
-  endpoint: 'http://127.0.0.1:8080',
+  endpoint: '<YOUR_LOCAL_MOCK_ORIGIN>',
+  mode: Mode.LocalSnapshot,
   clientToken: 'local-example',
   applicationId: 'demo-web',
   project: 'demo',
   environment: 'development',
 });
 
-await OpenFeature.setContext({ targetingKey: 'user-42', plan: 'pro' });
-await OpenFeature.setProviderAndWait(provider);
-
-const { value, variant, reason } = OpenFeature.getClient().getBooleanDetails('demo.enabled', false);
-console.log(`${value} / ${variant} / ${reason}`);
+try {
+  await OpenFeature.setContext({ targetingKey: 'user-42', plan: 'pro' });
+  await OpenFeature.setProviderAndWait(provider);
+  const result = OpenFeature.getClient().getBooleanDetails('demo.enabled', false);
+  console.log(`${result.value} / ${result.variant} / ${result.reason}`);
+} finally {
+  await OpenFeature.close();
+}
 ```
 
 Bundle and serve the example from the same terminal:
@@ -344,33 +361,32 @@ The page uses a built-in flag. Open the page to see the simulated
 
 ## Local snapshot mode
 
-Local snapshot mode is the default. The Provider fetches and verifies the full
-snapshot before replacing its in-memory revision. SSE is only a notification;
-polling with ETag remains the recovery path. Refresh and reconnect failures use
+Local snapshot mode is the default. The Provider verifies RFC 8785 JCS/SHA-256
+on every full snapshot download and cache restore. SSE notifications trigger a
+snapshot request, and polling with ETag remains the recovery path. Refresh and reconnect failures use
 exponential backoff with jitter. Returning online or making the page visible
 triggers a best-effort refresh.
 
-### Browser storage and signature verification
+### Browser storage and snapshot integrity
 
-To enable browser storage and require signed snapshots, add these settings to
-the Provider configuration:
+This example caches snapshots from the local mock. Only use browser snapshots
+for rules and variants that every user of the application may inspect.
 
 ```ts
-import { BrowserStorageCache, GFeatureWebProvider } from '@cloudcare/gfeature-web';
+import { BrowserStorageCache, GFeatureWebProvider, Mode } from '@cloudcare/gfeature-web';
 
 const provider = new GFeatureWebProvider({
-  endpoint: 'https://dataway.example.com',
-  project: 'checkout',
-  environment: 'production',
-  clientToken,
-  applicationId: rumApplicationId,
-  cache: new BrowserStorageCache(window.localStorage, 'checkout', 'production'),
-  requireSignedSnapshots: true,
-  trustedSigningKeys: {
-    'primary-2026': publicKeyBytes,
-  },
+  endpoint: '<YOUR_LOCAL_MOCK_ORIGIN>',
+  mode: Mode.LocalSnapshot,
+  project: 'demo',
+  environment: 'development',
+  clientToken: 'local-example',
+  applicationId: 'demo-web',
+  cache: new BrowserStorageCache(window.localStorage, 'demo', 'development'),
 });
 ```
+
+The SDK accepts checksum-only delivery. Signed snapshots, nonempty trust bundles and attempts to enable Ed25519 verification are rejected.
 
 `BrowserStorageCache` is opt-in. The Provider verifies cached snapshots before
 using them as a stale offline fallback. After verifying a replacement, it can
@@ -384,16 +400,6 @@ Its asynchronous `checkAndAdvance(checkpoint)` must atomically maintain the
 per-scope revision/fingerprint high-water mark outside that storage. Any error
 prevents installation. The option is local-snapshot only.
 
-Trust bundles can be rotated without recreating the Provider; the current
-snapshot must still verify under the replacement bundle:
-
-```ts
-await provider.updateTrustedSigningKeys({
-  'primary-2026': currentPublicKey,
-  'next-2026': nextPublicKey,
-});
-```
-
 ## Remote OFREP mode
 
 The OpenFeature Web SDK evaluates synchronously and uses one static context per
@@ -405,6 +411,13 @@ new context, `setProviderAndWait` waits for its bulk results. A named client
 inheriting the default provider can also use `setContext(domain, context)`
 to load its own results. It continues to follow replacements of the default provider.
 
+Use this mode for Guance DataWay browser integration. In your browser entry
+point, supply your workspace settings and a Boolean flag published to the
+client view. Use the active user’s stable ID as the targeting key in your application.
+For a local run, use the same mock settings and bundling steps
+as the [local example](#read-your-first-flag). Both examples print
+`true / on / TARGETING_MATCH` against the bundled mock.
+
 ```ts
 import { OpenFeature } from '@openfeature/web-sdk';
 import {
@@ -412,14 +425,23 @@ import {
   Mode,
 } from '@cloudcare/gfeature-web';
 
-await OpenFeature.setContext({ targetingKey: currentUser.id });
-await OpenFeature.setProviderAndWait(new GFeatureWebProvider({
-  endpoint: 'https://dataway.example.com',
-  project: 'checkout',
-  environment: 'production',
+const provider = new GFeatureWebProvider({
+  endpoint: '<YOUR_DATAWAY_BASE_URL>',
+  clientToken: '<YOUR_WORKSPACE_CLIENT_TOKEN>',
+  applicationId: '<YOUR_RUM_APP_ID>',
+  project: '<YOUR_WORKSPACE_UUID>',
+  environment: '<YOUR_ENVIRONMENT_KEY>',
   mode: Mode.RemoteOfrep,
-  clientToken, applicationId: rumApplicationId,
-}));
+});
+
+try {
+  await OpenFeature.setContext({ targetingKey: 'user-42', plan: 'pro' });
+  await OpenFeature.setProviderAndWait(provider);
+  const result = OpenFeature.getClient().getBooleanDetails('demo.enabled', false);
+  console.log(`${result.value} / ${result.variant} / ${result.reason}`);
+} finally {
+  await OpenFeature.close();
+}
 ```
 
 A non-empty `targetingKey` is required before remote initialization. Remote
@@ -437,19 +459,10 @@ Use a public workspace Client Token in browser code. Legacy direct-center
 integrations can supply a per-request `tokenSource`. Keep admin credentials and
 signing private keys on the server.
 
-For DataWay, use the workspace Client Token, the published project and environment,
-and the same application ID used to initialize Guance RUM:
-
-```ts
-const provider = new GFeatureWebProvider({
-  endpoint: dataWayUrl, clientToken, project: 'demo', environment: 'development', applicationId: rumApplicationId,
-});
-await OpenFeature.setProviderAndWait(provider);
-```
-
+Use the [remote example](#remote-ofrep-mode) with the same application ID as Guance RUM.
 The SDK sends `X-Token` for authentication and `X-Application-Id` to identify
-the browser application. Kodo selects the snapshot by authenticated workspace,
-project and environment. Guance RUM supplies the same application ID on
+the browser application. Kodo evaluates the client view for the authenticated
+workspace, project and environment. Guance RUM supplies the same application ID on
 events through its own `applicationId` setting.
 See the [DataWay setup](docs/sdk-setup.md#connect-through-guance-dataway).
 
@@ -488,3 +501,16 @@ The suite executes the unchanged evaluator and integrity vectors, tests local
 cache/SSE and remote static-context behavior, builds declarations, creates a
 browser bundle, inspects the npm tarball contents, and executes the bundle in
 Google Chrome.
+
+
+When a snapshot request is refused or a published view is explicitly empty, the
+provider stops evaluating the previous snapshot. The built-in cache records the
+invalidation for the same endpoint and credential scope, so a restart cannot
+restore the invalidated data. Temporary network or service failures can still
+use an eligible cached snapshot within the configured max-stale period.
+
+A custom browser cache must implement the invalidation hooks to provide the
+same protection across provider instances and browser reloads. The third argument
+to `save(payload, rejectedPayload, validate, expectedEpoch)` remains the optional
+validator. Caches that implement invalidation must check the fourth argument
+against their current epoch before publishing a response.

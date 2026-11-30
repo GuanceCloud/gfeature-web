@@ -2,7 +2,7 @@ import type { ResolvedConfig } from './config.js';
 import { DeliveryWorkers } from './delivery.js';
 import { contextObject } from './context.js';
 import { canonicalize } from './jcs.js';
-import { OfrepClient, remoteResolution, type RemoteFlag } from './ofrep.js';
+import { AuthorizationError, OfrepClient, remoteResolution, type RemoteFlag } from './ofrep.js';
 import { errorResolution } from './resolution.js';
 import type { ProviderRuntime, RuntimeEvents } from './runtime-contract.js';
 import { message, RuntimeState } from './runtime-state.js';
@@ -28,6 +28,9 @@ export class RemoteRuntime implements ProviderRuntime {
   private readonly ofrep: OfrepClient;
   private readonly state: RuntimeState;
   private readonly caches = new Map<string, ContextCache>();
+  private requestSequence = 0;
+  private lastAuthorizedRequest = 0;
+  private revocation = 0;
   private revision = 0;
   private etag = '';
   private workers: DeliveryWorkers | undefined;
@@ -64,10 +67,13 @@ export class RemoteRuntime implements ProviderRuntime {
   }
 
   async checkHealth(): Promise<void> {
+    const request = ++this.requestSequence;
     try {
       await this.ofrep.checkHealth();
+      if (request < this.revocation) throw new Error('authorization changed during health check');
       this.clearError('health');
     } catch (error) {
+      if (error instanceof AuthorizationError) this.revoke(request, error);
       this.recordError('health', error);
       throw error;
     }
@@ -141,6 +147,35 @@ export class RemoteRuntime implements ProviderRuntime {
     this.logger.warn('gfeature operation failed', error);
   }
 
+  authorizationGeneration(): number { return ++this.requestSequence; }
+
+  async invalidateSseAuthorization(status: number, request: number): Promise<void> {
+    if (request >= this.lastAuthorizedRequest) this.revoke(request, new AuthorizationError(status));
+  }
+
+  private revoke(request: number, error: AuthorizationError): void {
+    if (this.closed || request < this.revocation) return;
+    // A denial invalidates every bulk request already in flight for this credential.
+    this.revocation = ++this.requestSequence;
+    this.lastAuthorizedRequest = 0;
+    this.revision = 0;
+    this.etag = '';
+    this.startupHealth = undefined;
+    this.state.initialized = false;
+    this.state.source = SnapshotSource.None;
+    this.state.loadedAt = undefined;
+    this.state.lastRefreshAt = undefined;
+    this.state.refreshFailure(error, false);
+    for (const cache of this.caches.values()) {
+      delete cache.flags;
+      cache.revision = 0;
+      cache.etag = '';
+      cache.state = new RuntimeState(this.config);
+      cache.state.refreshFailure(error, false);
+    }
+    for (const cache of this.caches.values()) this.events.error(error.message, cache.key);
+  }
+
   private cacheFor(context: JsonObject): ContextCache {
     const key = canonicalize(context);
     let cache = this.caches.get(key);
@@ -154,10 +189,11 @@ export class RemoteRuntime implements ProviderRuntime {
   private refreshContext(cache: ContextCache, emitEvents: boolean, previousFlags?: Map<string, RemoteFlag>): Promise<void> {
     const operation = (cache.queue ?? Promise.resolve()).then(() => this.telemetry.operation('gfeature.snapshot.refresh', async () => {
       if (this.closed) throw new Error('provider is shut down');
+      const generation = this.revocation;
       try { await this.fetchEvaluations(cache, emitEvents, previousFlags); }
       catch (error) {
         if (this.caches.get(cache.key) !== cache && !this.closed) return;
-        this.markRefreshFailure(cache, error, emitEvents);
+        if (generation === this.revocation && !(error instanceof AuthorizationError)) this.markRefreshFailure(cache, error, emitEvents);
         throw error;
       }
     }));
@@ -170,12 +206,21 @@ export class RemoteRuntime implements ProviderRuntime {
     // Bulk results can change at a time-window boundary without a new snapshot
     // revision, so remote browser refreshes must not be short-circuited by ETag.
     if (this.caches.get(cache.key) !== cache) return;
+    const request = ++this.requestSequence;
+    let result;
+    try {
+      result = await this.ofrep.evaluateAll(cache.context);
+    } catch (error) {
+      if (error instanceof AuthorizationError) this.revoke(request, error);
+      throw error;
+    }
+    if (request < this.revocation) throw new Error('authorization changed during bulk evaluation');
     const minimumRevision = this.revision;
-    const result = await this.ofrep.evaluateAll(cache.context);
     if (this.caches.get(cache.key) !== cache) return;
     if (result.revision < minimumRevision) {
       throw new Error(`remote revision regressed from ${minimumRevision} to ${result.revision}`);
     }
+    this.lastAuthorizedRequest = Math.max(request, this.lastAuthorizedRequest);
     const baseline = cache.flags ?? previousFlags;
     const recovering = cache.state.lastErrorOperation === 'refresh' || (!this.state.initialized && !!this.workers);
     const changed = baseline ? changedKeys(baseline, result.flags) : recovering ? [...result.flags.keys()] : [];

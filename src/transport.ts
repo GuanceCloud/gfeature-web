@@ -29,7 +29,8 @@ export class Transport {
     this.http = config.transport ?? new FetchHttpTransport();
   }
 
-  async request(method: string, url: string, body?: unknown, extraHeaders: Record<string, string> = {}): Promise<HttpResponseData> {
+  async request(method: string, url: string, body?: unknown, extraHeaders: Record<string, string> = {},
+    snapshotResponse = false): Promise<HttpResponseData> {
     let payload: string | undefined;
     if (body !== undefined) {
       payload = JSON.stringify(body);
@@ -42,9 +43,18 @@ export class Transport {
       const response = await abortable(() => this.http.fetch(this.requestUrl(url), {
         method, headers, ...(payload !== undefined ? { body: payload } : {}), signal: deadline.signal, redirect: 'error',
       }), deadline.signal);
-      const responseBody = await abortable(
-        () => boundedRead(response.body, this.config.maxPayloadBytes), deadline.signal,
-      );
+      let responseBody: Uint8Array = new Uint8Array();
+      if (response.status === 401 || response.status === 403 || (snapshotResponse && response.status !== 200 && response.status !== 404)) {
+        void response.body?.cancel().catch(() => undefined);
+      } else {
+        const limit = snapshotResponse && response.status === 404 ? 4096 : this.config.maxPayloadBytes;
+        try {
+          responseBody = await abortable(() => boundedRead(response.body, limit, deadline.signal), deadline.signal);
+        } catch (error) {
+          // A malformed or unreadable 404 is still an authoritative negative response.
+          if (!snapshotResponse || response.status !== 404) throw error;
+        }
+      }
       return { status: response.status, headers: response.headers, body: responseBody };
     } finally {
       deadline.cleanup();
@@ -84,7 +94,9 @@ export class Transport {
       if (/[\r\n]/.test(token)) throw new Error('authorization token contains a newline');
       headers['x-token'] = token;
     }
-    propagation.inject(context.active(), headers);
+    if (!this.config.telemetry.disabled) {
+      propagation.inject(context.active(), headers);
+    }
     return headers;
   }
 }
@@ -125,13 +137,17 @@ export function parseObject(response: HttpResponseData): Record<string, unknown>
   }
 }
 
-async function boundedRead(stream: ReadableStream<Uint8Array> | null, limit: number): Promise<Uint8Array> {
+async function boundedRead(stream: ReadableStream<Uint8Array> | null, limit: number, signal?: AbortSignal): Promise<Uint8Array> {
   if (!stream) return new Uint8Array();
   const reader = stream.getReader();
+  const onAbort = (): void => { void reader.cancel(signal?.reason).catch(() => undefined); };
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
   const chunks: Uint8Array[] = [];
   let length = 0;
   try {
     while (true) {
+      if (signal?.aborted) throw signal.reason ?? new Error('request aborted');
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
@@ -139,6 +155,7 @@ async function boundedRead(stream: ReadableStream<Uint8Array> | null, limit: num
       chunks.push(value);
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
   const result = new Uint8Array(length);

@@ -1,6 +1,6 @@
 {
   "name": "@cloudcare/gfeature-web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "GFeature OpenFeature provider for web browsers",
   "type": "module",
   "main": "./dist/index.js",
@@ -15,7 +15,9 @@
     "dist",
     "README.md"
   ],
-  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js",

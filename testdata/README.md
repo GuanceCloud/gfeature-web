@@ -6,10 +6,11 @@ These JSON files are implementation-independent release contracts.
   reason, error code, and rule ID in every language.
 - `integrity-v1/vector.json` must produce the exact checksum and Ed25519
   signature from the supplied deterministic test seed.
-- `integrity-v1/cache-roundtrip.json` ensures cache serialization preserves the
-  exact signed document, including explicit empty optional collections. Its
+- `integrity-v1/cache-roundtrip.json` is the legacy signed input rejected by SDKs.
+- `integrity-v1/checksum-roundtrip.json` exercises current cache serialization,
+  including explicit empty optional collections. Its
   cache names cover migration from the historical Go and Node fingerprints
-  to their shared scope name and signed-payload fingerprint.
+  to their shared scope name and canonical payload fingerprint.
 
 Language SDKs may add cases but must not edit existing expected results. A
 semantic change requires a new evaluator, integrity, or vector format version.

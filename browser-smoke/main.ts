@@ -56,8 +56,10 @@ try {
     client.getBooleanValue('greeting', false);
     client.track('paid', { value: amount });
     const actions = rumActions.slice(start);
-    const [exposure, payment] = actions;
-    if (actions.length !== 2 || exposure?.name !== 'gfeature_flag_exposure' || exposure.context?.gfeature_variant !== variant
+    const evaluations = actions.filter(action => action.name === 'gfeature_flag_evaluation');
+    const [exposure, payment] = actions.filter(action => action.name !== 'gfeature_flag_evaluation');
+    if (actions.length !== 4 || evaluations.length !== 2 || evaluations.some(a => a.context?.gfeature_variant !== variant)
+      || exposure?.name !== 'gfeature_flag_exposure' || exposure.context?.gfeature_variant !== variant
       || payment?.name !== 'gfeature_tracking' || payment.context?.gfeature_event_name !== 'paid'
       || payment.context.gfeature_flag_greeting_variant !== variant || payment.context.gfeature_event_value !== amount) {
       throw new Error(`unexpected RUM actions for ${targetingKey}: ${JSON.stringify(actions)}`);

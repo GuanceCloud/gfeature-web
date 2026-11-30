@@ -48,7 +48,7 @@ function evaluateKnownFlag<T extends JsonValue>(snapshot: JsonObject, flagKey: s
   try {
     for (const prerequisite of (flag.prerequisites ?? []) as JsonObject[]) {
       const dependencyKey = String(prerequisite.flagKey);
-      const dependency = flags[dependencyKey];
+      const dependency = Object.hasOwn(flags, dependencyKey) ? flags[dependencyKey] : undefined;
       if (!dependency) return errorResolution(defaultValue, 'PARSE_ERROR', `prerequisite flag ${JSON.stringify(dependencyKey)} is missing`);
       const variants = dependency.variants as Record<string, JsonValue>;
       const result = evaluateFlag(snapshot, dependencyKey, variants[String(dependency.offVariant)]!, context, now, state);
@@ -63,7 +63,7 @@ function evaluateKnownFlag<T extends JsonValue>(snapshot: JsonObject, flagKey: s
     state.visiting.delete(flagKey);
   }
 
-  const targetingKey = typeof context.targetingKey === 'string' ? context.targetingKey : '';
+  const targetingKey = Object.hasOwn(context, 'targetingKey') && typeof context.targetingKey === 'string' ? context.targetingKey : '';
   for (const rule of (flag.rules ?? []) as JsonObject[]) {
     if (!timeWindowActive(rule.timeWindow, now)) continue;
     const segmentKey = typeof rule.segment === 'string' ? rule.segment : '';
@@ -93,7 +93,7 @@ function segmentMatchesOnce(snapshot: JsonObject, key: string, context: JsonObje
   const cached = state.segments.get(key);
   if (cached !== undefined) return cached;
   const segments = snapshot.segments;
-  const segment = isObject(segments) ? (segments as Record<string, JsonObject>)[key] : undefined;
+  const segment = isObject(segments) && Object.hasOwn(segments, key) ? (segments as Record<string, JsonObject>)[key] : undefined;
   const matched = !!segment && segmentMatches(segment, context);
   state.segments.set(key, matched);
   return matched;
@@ -110,7 +110,7 @@ function variantResolution(snapshot: JsonObject, flag: JsonObject, variant: stri
 }
 
 function segmentMatches(segment: JsonObject, context: JsonObject): boolean {
-  const targetingKey = context.targetingKey;
+  const targetingKey = Object.hasOwn(context, 'targetingKey') && typeof context.targetingKey === 'string' ? context.targetingKey : '';
   const excluded = (segment.excluded ?? []) as JsonValue[];
   const included = (segment.included ?? []) as JsonValue[];
   if (targetingKey && excluded.includes(targetingKey)) return false;
@@ -122,7 +122,9 @@ function segmentMatches(segment: JsonObject, context: JsonObject): boolean {
 
 function timeWindowActive(value: JsonValue | undefined, now: Date): boolean {
   if (!isObject(value)) return true;
-  const nowMicros = BigInt(now.getTime()) * 1_000n;
+  const millis = now.getTime();
+  if (!Number.isFinite(millis)) return false;
+  const nowMicros = BigInt(millis) * 1_000n;
   if (typeof value.start === 'string' && nowMicros < parseRfc3339Micros(value.start, 'time window start')) return false;
   if (typeof value.end === 'string' && nowMicros >= parseRfc3339Micros(value.end, 'time window end')) return false;
   return true;
@@ -135,7 +137,7 @@ function conditionsMatch(conditions: JsonObject[], context: JsonObject): boolean
 function conditionMatches(condition: JsonObject, context: JsonObject): boolean {
   const attribute = String(condition.attribute);
   const operator = String(condition.operator);
-  const exists = Object.hasOwn(context, attribute) && context[attribute] !== null;
+  const exists = Object.hasOwn(context, attribute) && context[attribute] !== null && context[attribute] !== undefined;
   if (operator === 'exists') return exists;
   if (!exists) return false;
   const left = context[attribute];
@@ -154,19 +156,20 @@ function conditionMatches(condition: JsonObject, context: JsonObject): boolean {
   return false;
 }
 
-function valuesEqual(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
+function valuesEqual(left: JsonValue | undefined, right: JsonValue | undefined, depth = 0): boolean {
+  if (depth > 128) return false;
   if (typeof left === 'number' && typeof right === 'number') return left === right;
   if (left === right) return true;
   if (Array.isArray(left) || Array.isArray(right)) {
     return Array.isArray(left) && Array.isArray(right)
       && left.length === right.length
-      && left.every((value, index) => valuesEqual(value, right[index]));
+      && left.every((value, index) => valuesEqual(value, right[index], depth + 1));
   }
   if (!isObject(left) || !isObject(right)) return false;
   const leftKeys = Object.keys(left);
   const rightKeys = Object.keys(right);
   return leftKeys.length === rightKeys.length
-    && leftKeys.every((key) => Object.hasOwn(right, key) && valuesEqual(left[key], right[key]));
+    && leftKeys.every((key) => Object.hasOwn(right, key) && valuesEqual(left[key], right[key], depth + 1));
 }
 
 function bucketFor(input: string): number {

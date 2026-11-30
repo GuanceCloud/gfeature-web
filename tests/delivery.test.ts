@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { withChecksum } from './checksum.js';
 import { ProviderEvents, type EventDetails, type Logger } from '@openfeature/web-sdk';
 import { BrowserStorageCache, GFeatureWebProvider, SnapshotSource } from '../src/index.js';
 import type { ProviderRuntime } from '../src/runtime-contract.js';
@@ -11,6 +11,124 @@ import type { JsonObject } from '../src/types.js';
 
 const logger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const ROOT = new URL('../../', import.meta.url);
+
+test('Backend checksum is required for network and browser cache delivery', async () => {
+  const payload = await readFile(new URL('testdata/snapshot-integrity/backend-checksum.json', ROOT), 'utf8');
+  const cache = new BrowserStorageCache(new MemoryStorage(), 'ws1', 'prod');
+  let reply = payload;
+  let status = 200;
+  const config = {
+    endpoint: 'https://flags.example.test', project: 'ws1', environment: 'prod', cache,
+    disableSse: true, refreshIntervalMs: 3_600_000, retryInitialMs: 3_600_000, retryMaxMs: 3_600_000,
+    maxStaleMs: 3650 * 24 * 60 * 60 * 1_000, telemetry: { disabled: true }, logger,
+    transport: { fetch: async () => new Response(reply, { status }) },
+  };
+  const live = new GFeatureWebProvider(config);
+  try {
+    await live.initialize({});
+    assert.equal(live.resolveStringEvaluation('layout', 'fallback', {}, logger).value, '紧凑');
+
+    const { integrity, ...bare } = JSON.parse(payload) as JsonObject;
+    const metadata = integrity as JsonObject;
+    const invalid = [
+      bare,
+      { ...bare, integrity: null },
+      { ...bare, integrity: { ...metadata, algorithm: 'sha512' } },
+      { ...bare, integrity: { ...metadata, canonicalization: 'jcs' } },
+      { ...bare, integrity: { ...metadata, checksum: 'A'.repeat(64) } },
+      { ...bare, integrity: { ...metadata, signature: '' } },
+      { ...bare, revision: 6, integrity },
+    ];
+    for (const candidate of invalid) {
+      reply = JSON.stringify(candidate);
+      await assert.rejects(live.refresh());
+      assert.equal(live.diagnostics().revision, 5);
+
+      const emptyCache = new BrowserStorageCache(new MemoryStorage(), 'ws1', 'prod');
+      const network = new GFeatureWebProvider({ ...config, cache: emptyCache });
+      try { await assert.rejects(network.initialize({}), /initial snapshot refresh failed/); }
+      finally { await network.onClose(); }
+
+      const cached = new GFeatureWebProvider({
+        project: 'ws1', environment: 'prod', logger,
+        cache: { async load() { return { payload: reply, storedAt: Date.now() }; }, async save() {} },
+      });
+      try { await assert.rejects(cached.initialize({}), /no valid snapshot/); }
+      finally { await cached.onClose(); }
+    }
+  } finally {
+    await live.onClose();
+  }
+
+  status = 503;
+  const cached = new GFeatureWebProvider(config);
+  try {
+    await cached.initialize({});
+    assert.equal(cached.diagnostics().snapshotSource, SnapshotSource.Cache);
+    assert.equal(cached.diagnostics().revision, 5);
+    assert.equal(cached.resolveStringEvaluation('layout', 'fallback', {}, logger).value, '紧凑');
+  } finally {
+    await cached.onClose();
+  }
+
+  reply = payload;
+  status = 200;
+  assert.throws(() => new GFeatureWebProvider({ ...config, requireSignedSnapshots: true }), /signing is disabled/);
+});
+
+test('304 for an application-provided bare snapshot preserves the verified browser cache', async () => {
+  const cache = new BrowserStorageCache(new MemoryStorage(), 'demo', 'web');
+  const endpoint = 'https://flags.example.test';
+  const scoped = cache.forCredentials(endpoint, '', 'demo', 'web');
+  await scoped.save(JSON.stringify(snapshot(1, true)));
+  const { integrity: _integrity, ...initialSnapshot } = snapshot(2, false);
+  const config = { project: 'demo', environment: 'web', endpoint, disableSse: true, cache, logger };
+  const seeded = new GFeatureWebProvider({
+    ...config, initialSnapshot,
+    transport: { async fetch(_input, init) {
+      assert.equal(new Headers(init.headers).get('if-none-match'), 'snapshot-2');
+      return new Response(null, { status: 304 });
+    } },
+  });
+  try {
+    await seeded.initialize({});
+    assert.equal(seeded.diagnostics().revision, 2);
+    assert.equal(seeded.diagnostics().state, 'READY');
+  } finally {
+    await seeded.onClose();
+  }
+
+  const offline = new GFeatureWebProvider({
+    ...config, transport: { async fetch() { return new Response(null, { status: 503 }); } },
+  });
+  try {
+    await offline.initialize({});
+    assert.equal(offline.diagnostics().revision, 1);
+    assert.equal(offline.diagnostics().snapshotSource, SnapshotSource.Cache);
+  } finally {
+    await offline.onClose();
+  }
+});
+
+test('custom caches receive the validator in the third save argument', async () => {
+  const validated: boolean[] = [];
+  const provider = new GFeatureWebProvider({
+    project: 'demo', environment: 'web', endpoint: 'https://flags.example.test',
+    transport: new SnapshotTransport(snapshot(1, true)), disableSse: true,
+    cache: {
+      async load() { return undefined; },
+      async save(payload, _rejected, validate) {
+        if (validate) validated.push(await validate(payload), await validate('{}'));
+      },
+    },
+  });
+  try {
+    await provider.initialize({});
+    assert.deepEqual(validated, [true, false]);
+  } finally {
+    await provider.onClose();
+  }
+});
 
 test('verified browser storage cache is used as a stale offline fallback', async () => {
   const storage = new MemoryStorage();
@@ -46,6 +164,162 @@ test('verified browser storage cache is used as a stale offline fallback', async
   } finally {
     await Promise.all([offline.onClose(), other.onClose()]);
   }
+});
+
+test('denied and empty snapshot responses invalidate browser storage, but transient failures retain it', async () => {
+  const endpoint = 'https://flags.example.test';
+  const cache = new BrowserStorageCache(new MemoryStorage(), 'demo', 'web');
+  let response = () => json(snapshot(1, true));
+  let sentEtag: string | null = null;
+  const options = {
+    project: 'demo', environment: 'web', endpoint, cache, disableSse: true, refreshIntervalMs: 3_600_000, maxPayloadBytes: 1024,
+    telemetry: { disabled: true }, transport: {
+      async fetch(_input: string, init: RequestInit) {
+        sentEtag = new Headers(init.headers).get('if-none-match');
+        return response();
+      },
+    },
+  };
+  const provider = new GFeatureWebProvider(options);
+  const restarted = new GFeatureWebProvider(options);
+  try {
+    await provider.initialize({});
+    response = () => json({}, 503);
+    await assert.rejects(provider.refresh(), /503/);
+    assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).value, true);
+    response = () => json({ errorCode: 'FORBIDDEN', oversized: 'x'.repeat(4096) }, 403);
+    await assert.rejects(provider.refresh(), /403/);
+    assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).value, false);
+    response = () => json({}, 503);
+    await assert.rejects(restarted.initialize({}), /503/);
+
+    response = () => json(snapshot(1, true));
+    await provider.refresh();
+    assert.equal(sentEtag, null);
+    assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).value, true);
+    response = () => json({ errorCode: 'VIEW_EMPTY', metadata: { revision: 2 } }, 404);
+    await provider.refresh();
+    assert.equal(provider.diagnostics().revision, 2);
+    assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).errorCode, 'FLAG_NOT_FOUND');
+    response = () => json(snapshot(1, true));
+    await assert.rejects(restarted.initialize({}), /at or below the empty-view revision/);
+    response = () => json(snapshot(3, true));
+    await restarted.initialize({});
+    assert.equal(restarted.diagnostics().revision, 3);
+  } finally {
+    await Promise.all([provider.onClose(), restarted.onClose()]);
+  }
+});
+
+test('browser evaluation observes another provider invalidating its cache', async () => {
+  const endpoint = 'https://flags.example.test';
+  const storage = new MemoryStorage();
+  const cache = new BrowserStorageCache(storage, 'demo', 'web');
+  const scoped = cache.forCredentials(endpoint, '', 'demo', 'web');
+  const provider = new GFeatureWebProvider({
+    project: 'demo', environment: 'web', endpoint, cache, disableSse: true,
+    transport: new SnapshotTransport(snapshot(1, true)), telemetry: { disabled: true },
+  });
+  try {
+    await provider.initialize({});
+    assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).value, true);
+    await scoped.invalidate();
+    assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).value, false);
+  } finally {
+    await provider.onClose();
+  }
+});
+
+test('late browser writers cannot overwrite a newer invalidation or empty revision', async () => {
+  const storage = new class extends MemoryStorage {
+    onWrite?: (key: string) => void;
+    override setItem(key: string, value: string): void {
+      this.onWrite?.(key);
+      super.setItem(key, value);
+    }
+  }();
+  const first = new BrowserStorageCache(storage, 'demo', 'web');
+  const second = new BrowserStorageCache(storage, 'demo', 'web');
+  const older = await first.invalidate();
+  storage.onWrite = (key) => {
+    if (!key.includes(`:epoch:${older.epoch}:revision:`)) return;
+    delete storage.onWrite;
+    void second.invalidate(12);
+  };
+  await first.save(JSON.stringify(snapshot(5, true)), undefined, undefined, older.epoch);
+  assert.equal(await first.load(), undefined);
+  assert.equal(first.invalidation()?.emptyRevision, 12);
+  storage.onWrite = (key) => {
+    if (!key.endsWith(':invalidation')) return;
+    delete storage.onWrite;
+    void second.invalidate(14);
+  };
+  await first.invalidate();
+  assert.equal(first.invalidation()?.emptyRevision, 14);
+});
+
+test('clearing browser storage keeps credential-scoped invalidations', async () => {
+  const cache = new BrowserStorageCache(new MemoryStorage(), 'demo', 'web');
+  for (const token of ['', 'client']) {
+    const scoped = cache.forCredentials('https://flags.example.test', token, 'demo', 'web');
+    const state = await scoped.invalidate(2);
+    await scoped.save(JSON.stringify(snapshot(3, true)), undefined, undefined, state.epoch);
+    await cache.clear();
+    assert.equal(await scoped.load(), undefined);
+    assert.deepEqual(scoped.invalidation(), state);
+    await assert.rejects(scoped.save(JSON.stringify(snapshot(1, true))), /superseded/);
+  }
+});
+
+test('late SSE authorization denial cannot invalidate a newer successful GET', async () => {
+  let release!: (response: Response) => void;
+  const handshake = new Promise<Response>((resolve) => { release = resolve; });
+  let notifyStarted!: () => void;
+  const started = new Promise<void>((resolve) => { notifyStarted = resolve; });
+  let revision = 1;
+  const provider = new GFeatureWebProvider({
+    project: 'demo', environment: 'web', endpoint: 'https://flags.example.test',
+    timeoutMs: 3_000, refreshIntervalMs: 3_600_000, retryInitialMs: 3_600_000, retryMaxMs: 3_600_000,
+    telemetry: { disabled: true }, transport: {
+      async fetch(input: string) {
+        if (input.endsWith('/events')) {
+          notifyStarted();
+          return handshake;
+        }
+        return json(snapshot(revision, true));
+      },
+    },
+  });
+  try {
+    await provider.initialize({});
+    await started;
+    revision = 2;
+    await provider.refresh();
+    release(json({ errorCode: 'FORBIDDEN' }, 403));
+    await until(() => provider.diagnostics().lastErrorOperation === 'sse');
+    assert.equal(provider.diagnostics().revision, 2);
+    assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).value, true);
+  } finally {
+    release(json({ errorCode: 'FORBIDDEN' }, 403));
+    await provider.onClose();
+  }
+});
+
+test('a persisted empty revision prevents restart fallback before its epoch was written', async () => {
+  const storage = new class extends MemoryStorage {
+    failEpoch = false;
+    override setItem(key: string, value: string): void {
+      if (this.failEpoch && key.endsWith(':invalidation')) throw new Error('storage write interrupted');
+      super.setItem(key, value);
+    }
+  }();
+  const cache = new BrowserStorageCache(storage, 'demo', 'web');
+  await cache.save(JSON.stringify(snapshot(1, true)));
+  storage.failEpoch = true;
+  await assert.rejects(cache.invalidate(2), /storage write interrupted/);
+  const restarted = new BrowserStorageCache(storage, 'demo', 'web');
+  assert.equal(restarted.invalidation()?.emptyRevision, 2);
+  assert.equal(await restarted.load(), undefined);
 });
 
 test('a verified browser snapshot repairs rejected storage entries', async () => {
@@ -185,7 +459,7 @@ test('browser storage cache fails closed on conflicting immutable revisions', as
   conflict.etag = 'conflicting-revision-3';
   const conflictingStorage = new MemoryStorage();
   const conflictingCache = new BrowserStorageCache(conflictingStorage, 'demo', 'web');
-  await conflictingCache.save(JSON.stringify(conflict));
+  await conflictingCache.save(JSON.stringify(withChecksum(conflict)));
   const conflictingKey = versionEntryKey(conflictingStorage);
   storage.setItem(conflictingKey, conflictingStorage.getItem(conflictingKey)!);
   await assert.rejects(cache.load(), /conflicting immutable content/);
@@ -257,7 +531,7 @@ test('snapshot generated time prevents fresh browser storage from extending stal
   storage.setItem(cache.key, JSON.stringify({
     version: 1,
     storedAt: Date.now(),
-    payload: JSON.stringify(cached),
+    payload: JSON.stringify(withChecksum(cached)),
   }));
   const provider = new GFeatureWebProvider({
     project: 'demo', environment: 'web', cache, maxStaleMs: 1_000, telemetry: { disabled: true },
@@ -296,7 +570,7 @@ test('fetch-stream SSE triggers a full snapshot refresh and configuration event'
   }
 });
 
-test('trusted key updates are serialized behind snapshot refreshes', async () => {
+test('a trust update during refresh is rejected', async () => {
   const transport = new DelayedSnapshotTransport();
   const provider = new GFeatureWebProvider({
     endpoint: 'https://flags.example.test',
@@ -313,46 +587,19 @@ test('trusted key updates are serialized behind snapshot refreshes', async () =>
     transport.pause = true;
     const refresh = provider.refresh();
     await transport.started;
-    let updated = false;
-    const update = provider.updateTrustedSigningKeys({ next: new Uint8Array(32) }).then(() => { updated = true; });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(updated, false);
+    await assert.rejects(provider.updateTrustedSigningKeys({ next: new Uint8Array(32) }), /signing is disabled/);
     transport.release();
-    await Promise.all([refresh, update]);
-    assert.equal(updated, true);
+    await refresh;
   } finally {
     await provider.onClose();
   }
 });
 
-test('trusted key updates cannot race past initial snapshot verification', async () => {
-  const vector = JSON.parse(await readFile(new URL('testdata/integrity-v1/vector.json', ROOT), 'utf8')) as JsonObject;
-  const signed = structuredClone(vector.snapshot as JsonObject);
-  signed.integrity = {
-    algorithm: 'sha256', canonicalization: 'JCS', checksum: String(vector.expectedChecksum),
-    keyId: String(vector.keyId), signatureAlgorithm: 'ed25519', signature: String(vector.expectedSignature),
-  };
-  const seed = Buffer.from(String(vector.seedBase64), 'base64');
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8',
-  });
-  const publicDer = createPublicKey(privateKey).export({ format: 'der', type: 'spki' });
-  const nextDer = generateKeyPairSync('ed25519').publicKey.export({ format: 'der', type: 'spki' });
-  const provider = new GFeatureWebProvider({
-    project: 'integrity', environment: 'test', initialSnapshot: signed,
-    requireSignedSnapshots: true,
-    trustedSigningKeys: { [String(vector.keyId)]: new Uint8Array(publicDer.subarray(-32)) },
-    telemetry: { disabled: true },
-  });
-  try {
-    const initializing = provider.initialize({});
-    const update = provider.updateTrustedSigningKeys({ next: new Uint8Array(nextDer.subarray(-32)) });
-    await initializing;
-    await assert.rejects(update, /not trusted/);
-    assert.equal(provider.diagnostics().revision, 1);
-  } finally {
-    await provider.onClose();
-  }
+test('legacy signed initial snapshots are rejected at initialization', async () => {
+  const vector = JSON.parse(await readFile(new URL('testdata/integrity-v1/cache-roundtrip.json', ROOT), 'utf8')) as JsonObject;
+  const provider = new GFeatureWebProvider({ project: 'integrity', environment: 'test', initialSnapshot: vector.snapshot as JsonObject });
+  try { await assert.rejects(provider.initialize({}), /signing is disabled/); }
+  finally { await provider.onClose(); }
 });
 
 test('SSE event limit counts empty data lines', async () => {
@@ -607,7 +854,7 @@ function versionEntryKey(storage: Storage): string {
 }
 
 function snapshot(revision: number, enabled: boolean): JsonObject {
-  return {
+  return withChecksum({
     schemaVersion: 1,
     evaluatorVersion: 1,
     project: 'demo',
@@ -619,7 +866,7 @@ function snapshot(revision: number, enabled: boolean): JsonObject {
         key: 'feature', type: 'boolean', enabled: true, offVariant: enabled ? 'on' : 'off', variants: { on: true, off: false },
       },
     },
-  };
+  });
 }
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {

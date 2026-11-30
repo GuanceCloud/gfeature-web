@@ -34,7 +34,14 @@ function normalizeContextValue(value: unknown, depth: number, active: WeakSet<ob
   if (active.has(value)) throw new Error('evaluation context contains a circular value');
   active.add(value);
   try {
-    if (Array.isArray(value)) return value.map((entry) => normalizeContextValue(entry, depth + 1, active, work));
+    if (Array.isArray(value)) {
+      const normalized = new Array<unknown>(value.length);
+      for (let index = 0; index < value.length; index++) {
+        if (!(index in value)) throw new Error('evaluation context contains a sparse array');
+        normalized[index] = normalizeContextValue(value[index], depth + 1, active, work);
+      }
+      return normalized;
+    }
     return Object.fromEntries(Object.entries(value)
       .map(([key, entry]) => [key, normalizeContextValue(entry, depth + 1, active, work)]));
   } finally {

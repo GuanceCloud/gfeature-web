@@ -8,6 +8,7 @@ export class RuntimeState {
   source = SnapshotSource.None;
   loadedAt: Date | undefined;
   lastRefreshAt: Date | undefined;
+  private lastRefreshMono: number | undefined;
   lastError = '';
   lastErrorAt: Date | undefined;
   lastErrorOperation = '';
@@ -34,6 +35,7 @@ export class RuntimeState {
     const wasStale = this.stale;
     const now = new Date();
     this.lastRefreshAt = now;
+    this.lastRefreshMono = typeof performance !== 'undefined' ? performance.now() : undefined;
     if (dataLoaded) this.load(source, now);
     else this.source = source;
     this.stale = false;
@@ -63,7 +65,11 @@ export class RuntimeState {
 
   maxStaleExceeded(): boolean {
     if (!this.stale || !this.lastRefreshAt) return false;
-    const age = Date.now() - this.lastRefreshAt.getTime();
+    const wallAge = Date.now() - this.lastRefreshAt.getTime();
+    const monoAge = this.lastRefreshMono !== undefined && typeof performance !== 'undefined'
+      ? performance.now() - this.lastRefreshMono
+      : wallAge;
+    const age = wallAge < 0 ? monoAge : Math.max(wallAge, monoAge);
     return age < 0 || age > this.config.maxStaleMs;
   }
 

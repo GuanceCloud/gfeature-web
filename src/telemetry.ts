@@ -106,7 +106,8 @@ export class Telemetry {
 
   recordSseEvent(type: string): void {
     if (!this.enabled) return;
-    const attributes = { ...this.base, 'gfeature.sse.event_type': type };
+    const label = type === 'snapshot' ? 'snapshot' : 'other';
+    const attributes = { ...this.base, 'gfeature.sse.event_type': label };
     this.sseEvents.add(1, attributes);
     trace.getActiveSpan()?.addEvent('gfeature.sse.event', attributes);
   }

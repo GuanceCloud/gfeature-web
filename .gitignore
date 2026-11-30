@@ -17,3 +17,5 @@
 **/.phpunit.cache/
 
 /release-artifacts/
+/output/
+/owl-reports/

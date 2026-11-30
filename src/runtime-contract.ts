@@ -25,6 +25,8 @@ export interface ProviderRuntime {
   diagnostics(context?: JsonObject): Diagnostics;
   currentRevision(): number;
   currentEtag(): string;
+  authorizationGeneration?(): number;
+  invalidateSseAuthorization?(status: number, generation: number): Promise<void>;
   setSseConnected(connected: boolean): void;
   recordSseEvent(type: string): void;
   recordError(operation: string, error: unknown): void;

@@ -1,3 +1,4 @@
+import { withChecksum } from './checksum.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FirstSuccessfulStrategy, InMemoryProvider, MultiProvider, OpenFeature, ProviderEvents } from '@openfeature/web-sdk';
@@ -23,10 +24,12 @@ function gate() {
 
 for (const wait of [true, false]) {
   test(`global registration (wait=${wait}) reconciles only named providers inheriting context`, { timeout: 2000 }, async () => {
-    const requests: string[] = [], payments: unknown[] = [], exposed: unknown[] = [];
+    const requests: string[] = [], payments: unknown[] = [], exposed: unknown[] = [], evaluations: unknown[] = [];
     const named = remote(key => { requests.push(key); return key === 'alice' && requests.length === 1 ? 'A' : 'B'; }, {
       setGlobalContextProperty() {}, removeGlobalContextProperty() {}, addAction(name, data) {
-        (name === 'gfeature_tracking' ? payments : exposed).push(data?.gfeature_flag_checkout_variant);
+        if (name === 'gfeature_flag_evaluation') evaluations.push(data?.gfeature_variant);
+        if (name === 'gfeature_tracking') payments.push(data?.gfeature_flag_checkout_variant);
+        if (name === 'gfeature_flag_exposure') exposed.push(data?.gfeature_flag_checkout_variant);
       },
     });
     const original = new InMemoryProvider({}), phone = OpenFeature.getClient('phone');
@@ -55,6 +58,7 @@ for (const wait of [true, false]) {
       seen();
       assert.deepEqual(requests, ['alice', 'bob', 'alice']);
       assert.deepEqual(scoped, ['fixed']);
+      assert.deepEqual(evaluations, ['A', 'A', 'B', 'B', 'B', 'B']);
       assert.deepEqual(payments, ['A', 'B', undefined, 'B']);
       assert.deepEqual(exposed, ['A', 'B', 'B']);
     } finally { await OpenFeature.clearProviders(); }
@@ -225,8 +229,8 @@ test('switching users during snapshot startup waits for flags before the first R
   const provider = new GFeatureWebProvider({ project: 'shop', environment: 'test', endpoint: 'https://flags.test',
     disableSse: true, transport: { async fetch() {
       started.open(); await release.wait;
-      return Response.json({ schemaVersion: 1, evaluatorVersion: 1, project: 'shop', environment: 'test', revision: 1,
-        flags: { checkout: { key: 'checkout', type: 'string', enabled: true, variants: { B: 'B' }, offVariant: 'B' } } });
+      return Response.json(withChecksum({ schemaVersion: 1, evaluatorVersion: 1, project: 'shop', environment: 'test', revision: 1,
+        flags: { checkout: { key: 'checkout', type: 'string', enabled: true, variants: { B: 'B' }, offVariant: 'B' } } }));
     } } });
   try {
     const cold = OpenFeature.setProviderAndWait('phone', provider, user('old'));
