@@ -307,8 +307,8 @@ export class SnapshotRuntime implements ProviderRuntime {
   }
 
   private verifyScope(snapshot: Snapshot): void {
-    if (snapshot.project !== this.config.project || snapshot.environment !== this.config.environment) {
-      throw new Error(`snapshot scope is ${snapshot.project}/${snapshot.environment}, want ${this.config.project}/${this.config.environment}`);
+    if (snapshot.environment !== this.config.environment || (!this.config.clientToken && snapshot.project !== this.config.project)) {
+      throw new Error(`snapshot scope mismatch (project ${snapshot.project}, environment ${snapshot.environment})`);
     }
   }
 

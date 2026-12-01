@@ -14,16 +14,18 @@ evaluation alone, choose [local snapshot](#read-your-first-flag) or [remote OFRE
 
 ## Observability Cloud RUM
 
+Use RUM alone to count flag reads, track exposures, and attribute a checkout to its variant. These Actions use the configured RUM client directly. Browser OpenTelemetry is optional for applications that also export evaluation spans or SDK metrics.
+
 ### Install GFeature, OpenFeature, and the Guance RUM SDK
 
-Stable releases start at `0.3.0`. Once that version is available on npm, install it alongside the browser SDKs.
+Install the published package and its browser dependencies in your frontend project.
 
 ```bash
-npm install @cloudcare/gfeature-web@0.3.0 @openfeature/web-sdk @cloudcare/browser-rum
+npm install @cloudcare/gfeature-web @openfeature/web-sdk @cloudcare/browser-rum
 ```
 
-To test the build from this checkout, use the tarball below. From the
-repository root, use Node.js 20.6+ to create its npm package:
+To run the examples with the source that accompanies this guide, build the SDK
+from the repository root with Node.js 20.6 or later.
 
 ```bash
 npm ci
@@ -44,12 +46,12 @@ npm install "$pack_dir"/cloudcare-gfeature-web-*.tgz @openfeature/web-sdk @cloud
    the RUM application ID, public RUM intake `site`, and browser Client Token
    from the Web app's access configuration.
    [Guance Web application setup](https://docs.guance.com/real-user-monitoring/web/app-access/)
-2. Confirm your GFeature project has published a Boolean flag `checkout.v2`
-   to the environment used below. Get the flag configuration endpoint from
+2. Confirm the client view in your environment contains the published Boolean flag `checkout.v2`. Get the flag configuration endpoint from
    [GFeature DataWay setup](docs/sdk-setup.md#connect-through-guance-dataway).
 
 Reuse the workspace's browser Client Token and RUM application ID for both
-clients. Use the RUM SDK's `site` from the Web app and GFeature's `endpoint`
+clients. The RUM `service` option identifies the frontend application, such as
+`checkout-web` in this example. Use the RUM SDK's `site` from the Web app and GFeature's `endpoint`
 from the flag environment. They can be the same URL when both routes are
 served by that site. Initialize RUM once per page. If the app already does
 this, pass its initialized client to `guanceRum.client`. Put this in your
@@ -70,7 +72,6 @@ datafluxRum.init({
   applicationId,
   clientToken,
   env: 'production',
-  version: '1.0.0',
   service: 'checkout-web',
   sessionSampleRate: 100,
   sessionReplaySampleRate: 0,
@@ -78,10 +79,10 @@ datafluxRum.init({
 
 const provider = new GFeatureWebProvider({
   endpoint: '<YOUR_DATAWAY_BASE_URL>',
+  project: 'checkout', // Optional business name for telemetry.
   mode: Mode.RemoteOfrep,
   applicationId,
   clientToken,
-  project: '<YOUR_WORKSPACE_UUID>',
   environment: '<YOUR_ENVIRONMENT_KEY>',
   guanceRum: {
     client: datafluxRum,
@@ -114,16 +115,17 @@ the flag has no attributed variant.
 
 ### Verify exposures and business actions in Guance
 
-In the RUM application's **Action** explorer, find `gfeature_flag_exposure`
+In the RUM application's **Action** explorer, check `gfeature_flag_evaluation`
+for each read. Find `gfeature_flag_exposure`
 after a successful flag evaluation. Open its details and check
 `gfeature_flag_key=checkout.v2` and `gfeature_variant`. Then complete a
 checkout and find `gfeature_tracking` with
 `gfeature_event_name=checkout_completed`. Check that
 `gfeature_flag_checkout_v2_variant` matches the exposure's `gfeature_variant`
 and that `gfeature_event_value` matches the amount. To test intake before deploying a
-published flag, [send the standalone demo's Actions to your RUM app](telemetry-demo/README.md).
+published flag, [send the standalone demo's Actions to your RUM app](https://github.com/GuanceCloud/gfeature-web/tree/HEAD/telemetry-demo).
 
-If neither Action appears, confirm that the app has recent View data and check
+If no Actions appear, confirm that the app has recent View data and check
 the browser network and RUM initialization. If View data exists, check the flag
 key in `exposureFlags`, confirm the evaluation succeeded, and confirm that
 your checkout handler called `trackCheckoutCompleted()`.
@@ -171,7 +173,7 @@ Actions and reported evaluation errors.
 
 | Global RUM field | Meaning |
 | --- | --- |
-| `gfeature_project` | GFeature project |
+| `gfeature_project` | Project configured in the SDK. Empty when omitted. |
 | `gfeature_environment` | Flag environment, such as `production` |
 | `gfeature_mode` | `local_snapshot` or `remote_ofrep` |
 | `gfeature_provider_state` | `NOT_READY`, `READY`, `STALE`, or `STOPPING` |
@@ -204,7 +206,8 @@ Each allowlisted flag emits one `gfeature_flag_exposure` per targeting key,
 revision, flag, variant, evaluation reason, and rule ID. For example, a default
 control value followed by a `SPLIT` into the control group produces two actions.
 Providers sharing a RUM client share its in-memory history of the last 4,096
-distinct exposures. A page reload starts a new history. Evaluations without
+distinct exposures. DataWay deduplication includes the endpoint, Client Token,
+RUM application, configured business name and environment. A page reload starts a new history. Evaluations without
 a targeting key use a shared anonymous subject in that history.
 Filter on `gfeature_reason` and `gfeature_rule_id` to count experiment exposures.
 An exposure is recorded after application validation succeeds. With OpenFeature
@@ -212,7 +215,7 @@ MultiProvider, only the selected result counts as an exposure. When its children
 share a RUM client, one tracking call produces one conversion for the paying
 user when any child enables tracking. A payment uses assignments from the
 paying client's domain, bound provider, and full evaluation context. If two
-children use the same alias within the same project, environment, and revision,
+children use the same alias within the same connection scope, environment, and revision,
 the payment uses the most recently evaluated variant for that alias. When
 another child sends the RUM action, the action carries the assigning child's
 project, environment, and revision. The SDK payment counter also uses the
@@ -231,7 +234,7 @@ calls `client.track()`. Set `trackingActionName` to customize the name or
 | --- | --- |
 | `gfeature_event_name` | Name passed to `client.track()`, such as `checkout_completed` |
 | `gfeature_event_value` | Numeric value from the event details. Defaults to `0`. |
-| `gfeature_attributes` | Object containing event attributes listed in `trackingAttributeKeys`. Included when at least one matching attribute is present. Guance Browser RUM 3.3.5 serializes this object as a JSON string, for example `{"currency":"USD"}`, in the Action record. |
+| `gfeature_attributes` | Object containing event attributes listed in `trackingAttributeKeys`. Included when at least one matching attribute is present. If the Action record contains JSON text such as `{"currency":"USD"}`, decode it to read the attributes. |
 | `gfeature_flag_<alias>_variant` | Variant already evaluated for the subject being tracked. The adapter uses `null` to mask any page-level variant with no assignment for that subject. |
 
 The adapter omits the targeting key, full evaluation context, and raw flag
@@ -250,7 +253,7 @@ For backend telemetry, follow the [server SDK setup links](docs/sdk-setup.md#sen
 
 ### OpenTelemetry fields
 
-The browser instrumentation scope is `gfeature-web`. Configure an
+For an application that also needs browser SDK spans or metrics, the instrumentation scope is `gfeature-web`. Configure an
 OpenTelemetry meter provider and tracer provider with exporters to collect
 these signals. GFeature uses the registered global providers or the ones
 supplied in `telemetry.meterProvider` and `telemetry.tracerProvider`.
@@ -278,9 +281,9 @@ The evaluation counter, histogram, and span include the flag key
 absent variant or error code. Snapshot refresh, health check, and SSE
 connection failures set the span error status and record an exception.
 
-In Guance Metrics, select `otel_service` and group `gfeature.evaluations`
-by `feature_flag_result_variant` to count evaluations. In the RUM Action
-explorer, filter `action_name=gfeature_tracking` by `gfeature_event_name`
+Browser metrics use the application's OTLP pipeline. In the RUM Action explorer,
+count `gfeature_flag_evaluation` by `gfeature_variant` for reads, including
+repeats. Count `gfeature_flag_exposure` for deduplicated exposures. Filter `action_name=gfeature_tracking` by `gfeature_event_name`
 and group by `gfeature_flag_<alias>_variant` to attribute payments. The native
 tracking counter records one call with its outcome. The RUM Action carries
 the payment value and the user's assigned variants.
@@ -355,13 +358,13 @@ python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
 Open [the demo](http://127.0.0.1:8000/telemetry-demo/) and open DevTools → Console.
-The page uses a built-in flag. Open the page to see the simulated
-`gfeature_flag_exposure` and click the checkout button to see
-`gfeature_tracking`. [Demo walkthrough](telemetry-demo/README.md)
+The demo reads a built-in flag twice. The page shows two `gfeature_flag_evaluation`
+Actions and one `gfeature_flag_exposure`. Click the checkout button to see
+`gfeature_tracking` with the assigned variant. [Demo walkthrough](https://github.com/GuanceCloud/gfeature-web/tree/HEAD/telemetry-demo)
 
 ## Local snapshot mode
 
-Local snapshot mode is the default. The Provider verifies RFC 8785 JCS/SHA-256
+Local snapshot mode is the SDK default. Use it with the bundled mock or a center that explicitly serves browser-safe snapshots. Kodo requires `Mode.RemoteOfrep` in browsers. The Provider verifies RFC 8785 JCS/SHA-256
 on every full snapshot download and cache restore. SSE notifications trigger a
 snapshot request, and polling with ETag remains the recovery path. Refresh and reconnect failures use
 exponential backoff with jitter. Returning online or making the page visible
@@ -388,7 +391,11 @@ const provider = new GFeatureWebProvider({
 
 The SDK accepts checksum-only delivery. Signed snapshots, nonempty trust bundles and attempts to enable Ed25519 verification are rejected.
 
-`BrowserStorageCache` is opt-in. The Provider verifies cached snapshots before
+`BrowserStorageCache` is opt-in. DataWay cache entries are scoped to the RUM
+application as well as the endpoint, credential, project and environment. Connect
+once to populate the cache for that application before relying on offline startup.
+
+The Provider verifies cached snapshots before
 using them as a stale offline fallback. After verifying a replacement, it can
 repair a rejected entry while preserving a newer snapshot saved by another tab
 during the refresh. Do not enable it if targeting rules or
@@ -429,7 +436,6 @@ const provider = new GFeatureWebProvider({
   endpoint: '<YOUR_DATAWAY_BASE_URL>',
   clientToken: '<YOUR_WORKSPACE_CLIENT_TOKEN>',
   applicationId: '<YOUR_RUM_APP_ID>',
-  project: '<YOUR_WORKSPACE_UUID>',
   environment: '<YOUR_ENVIRONMENT_KEY>',
   mode: Mode.RemoteOfrep,
 });
@@ -444,6 +450,13 @@ try {
 }
 ```
 
+For Kodo, supply the workspace Client Token, the published environment and a
+registered RUM application ID. The SDK uses remote OFREP to read the client view.
+Set the optional `project` to a name such as `checkout` or `growth-experiment`
+to label telemetry. Kodo derives the workspace from the Client Token for both
+named and unnamed connections. To target a flag by a business attribute, pass
+that attribute separately in `OpenFeature.setContext()`.
+
 A non-empty `targetingKey` is required before remote initialization. Remote
 results are deliberately not persisted because they are user-context-specific.
 Remote bulk requests are unconditional: a time-window result can change without
@@ -455,18 +468,17 @@ in-memory map, bulk responses must include a positive safe-integer
 
 ## Browser authentication and CORS
 
-Use a public workspace Client Token in browser code. Legacy direct-center
-integrations can supply a per-request `tokenSource`. Keep admin credentials and
-signing private keys on the server.
+Use a public workspace Client Token in browser code. Direct-center
+integrations can supply a per-request `tokenSource`. Keep admin credentials on the server.
 
 Use the [remote example](#remote-ofrep-mode) with the same application ID as Guance RUM.
 The SDK sends `X-Token` for authentication and `X-Application-Id` to identify
 the browser application. Kodo evaluates the client view for the authenticated
-workspace, project and environment. Guance RUM supplies the same application ID on
+workspace and environment after checking that the application belongs to the workspace. Guance RUM supplies the same application ID on
 events through its own `applicationId` setting.
 See the [DataWay setup](docs/sdk-setup.md#connect-through-guance-dataway).
 
-From the gfeature-go checkout, the mock center must explicitly allow the application's origin:
+When using the local mock, allow the application's origin:
 
 ```bash
 go run ./cmd/gfeature-center \
@@ -509,6 +521,7 @@ invalidation for the same endpoint and credential scope, so a restart cannot
 restore the invalidated data. Temporary network or service failures can still
 use an eligible cached snapshot within the configured max-stale period.
 
+Scope custom caches to the endpoint, credential, RUM application and environment.
 A custom browser cache must implement the invalidation hooks to provide the
 same protection across provider instances and browser reloads. The third argument
 to `save(payload, rejectedPayload, validate, expectedEpoch)` remains the optional

@@ -44,13 +44,14 @@ const CACHE_CHANGED = Symbol('cache changed');
 export class BrowserStorageCache implements SnapshotCache {
   readonly key: string;
 
-  constructor(private readonly storage: Storage, project: string, environment: string, prefix = 'gfeature') {
-    if (!project || !environment || !prefix) throw new Error('cache prefix, project, and environment are required');
-    this.key = `${prefix}:${encodeURIComponent(project)}:${encodeURIComponent(environment)}`;
+  constructor(private readonly storage: Storage, project: string | undefined, environment: string, prefix = 'gfeature') {
+    if (!environment || !prefix) throw new Error('cache prefix and environment are required');
+    this.key = `${prefix}:${encodeURIComponent(project ?? '')}:${encodeURIComponent(environment)}`;
   }
 
-  forCredentials(endpoint: string, token: string, project: string, environment: string): BrowserStorageCache {
-    const credentialScope = hex(sha256(endpoint.replace(/\/+$/, '') + '\0' + token));
+  forCredentials(endpoint: string, token: string, project: string, environment: string, applicationId?: string): BrowserStorageCache {
+    const site = endpoint.replace(/\/+$/, '');
+    const credentialScope = hex(sha256(token ? JSON.stringify([site, token, applicationId ?? '']) : site + '\0' + token));
     return new BrowserStorageCache(this.storage, project, environment, this.key + (token ? ':dataway:' : ':direct:') + credentialScope);
   }
 

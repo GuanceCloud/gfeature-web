@@ -28,4 +28,4 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 ## 在业务应用中接入
 
-Console 计数和链路用于本地诊断。在业务应用的浏览器入口先初始化观测云 RUM SDK，再将 RUM client 传给 `GFeatureWebProvider`。在观测云 RUM 中查看去重后的曝光和业务 Action。 [Web RUM 接入](../README.md#observability-cloud-rum)
+在业务应用的浏览器入口初始化观测云 RUM SDK，将 RUM client 传给 `GFeatureWebProvider`，即可在 RUM 中查看每次 Flag 读取、去重曝光以及支付归属的变体。Demo 中的 OpenTelemetry 配置用于在 Console 查看指标和链路。 [Web RUM 接入](../README.md#observability-cloud-rum)

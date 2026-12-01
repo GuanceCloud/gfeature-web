@@ -80,7 +80,7 @@ export class Transport {
   private requestUrl(url: string): string {
     if (!this.config.clientToken) return url;
     const target = new URL(url);
-    target.searchParams.set('project', this.config.project);
+    if (this.config.project) target.searchParams.set('project', this.config.project);
     target.searchParams.set('environment', this.config.environment);
     target.searchParams.set('to_headless', 'true');
     return target.toString();

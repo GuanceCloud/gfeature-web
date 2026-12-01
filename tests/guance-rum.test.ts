@@ -732,6 +732,48 @@ function remoteCheckout(rum: RumMock, answer: (user: string) => 'A' | 'B' | 503 
     } }, ...overrides });
 }
 
+for (const project of ['', 'checkout']) {
+  test(`exposures deduplicate within the DataWay credential and application for project ${JSON.stringify(project)}`, async () => {
+    const rum = new RumMock();
+    try {
+      for (const [domain, token, app] of [['first', 'token-A', 'app'], ['repeat', 'token-A', 'app'],
+        ['other-token', 'token-B', 'app'], ['other-app', 'token-A', 'another-app']] as const) {
+        const provider = remoteCheckout(rum, () => 'A', 'STATIC', { project, clientToken: token, applicationId: app });
+        await OpenFeature.setProviderAndWait(domain, provider, { targetingKey: 'buyer' });
+        assert.equal(OpenFeature.getClient(domain).getStringDetails('checkout', '').variant, 'A');
+      }
+      assert.deepEqual(rum.actions.map(a => [a.name, a.context.gfeature_project]),
+        Array(3).fill(['gfeature_flag_exposure', project]));
+    } finally { await OpenFeature.clearProviders(); }
+  });
+
+  for (const sharedBridge of [true, false]) {
+    test(`payment uses the selected DataWay credential for project ${JSON.stringify(project)} (one bridge: ${sharedBridge})`, async () => {
+      const rum = new RumMock();
+      const guanceRum = { client: rum, exposureFlags: { checkout: 'checkout', price: 'price' } };
+      const children = ['checkout', 'price'].map(key => ({ provider: new GFeatureWebProvider({
+        endpoint: 'https://flags.test', clientToken: 'token-' + key, applicationId: 'app', environment: 'test', project,
+        mode: Mode.RemoteOfrep, disableRemoteHealthCheck: true, disableSse: true,
+        ...(key === 'checkout' || !sharedBridge ? { guanceRum } : {}),
+        transport: { async fetch() { return Response.json({ metadata: { revision: 1 },
+          flags: [{ key, value: 'new', variant: 'B', reason: 'STATIC' }] }); } },
+      }) }));
+      try {
+        await OpenFeature.setProviderAndWait('store', new MultiProvider(children, new FirstSuccessfulStrategy()), { targetingKey: 'buyer' });
+        const client = OpenFeature.getClient('store');
+        assert.equal(client.getStringDetails('checkout', '').variant, 'B');
+        assert.equal(client.getStringDetails('price', '').variant, 'B');
+        client.track('paid');
+        const payment = rum.actions.at(-1)!;
+        assert.equal(payment.name, 'gfeature_tracking');
+        assert.equal(payment.context.gfeature_project, project);
+        assert.equal(payment.context.gfeature_flag_checkout_variant ?? null, null);
+        assert.equal(payment.context.gfeature_flag_price_variant, 'B');
+      } finally { await OpenFeature.clearProviders(); }
+    });
+  }
+}
+
 for (const rumOnPrimary of [true, false]) {
   for (const reverse of [true, false]) {
     test(`one RUM bridge attributes flags from both children (primary RUM: ${rumOnPrimary}, price first: ${reverse})`, async () => {

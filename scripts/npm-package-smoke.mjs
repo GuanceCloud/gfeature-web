@@ -18,6 +18,11 @@ try {
   if (typeof entry?.filename !== 'string' || !entry.filename) {
     throw new Error(`npm pack did not report a tarball filename for ${metadata.name}`);
   }
+  // Standalone exports ship the setup guide linked from their README.
+  const readme = await readFile(join(packageDir, 'README.md'), 'utf8');
+  if (readme.includes('](docs/sdk-setup.md#') && !entry.files?.some(({ path }) => path === 'docs/sdk-setup.md')) {
+    throw new Error('SDK setup guide is missing from the packed archive');
+  }
   const tarball = join(temporary, entry.filename);
   const dependencies = { [metadata.name]: `file:${tarball}` };
   for (const name of Object.keys({ ...metadata.dependencies, ...metadata.peerDependencies })) {

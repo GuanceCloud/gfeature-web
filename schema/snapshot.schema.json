@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://gfeature.dev/schema/snapshot-v1.json",
   "title": "GFeature Snapshot v1",
+  "description": "Snapshot structure, including seeds and legacy conformance fixtures. SDK network and cache delivery requires checksum-only integrity (algorithm, canonicalization, checksum). SDKs reject signature metadata.",
   "type": "object",
   "required": ["schemaVersion", "evaluatorVersion", "project", "environment", "revision", "flags"],
   "properties": {

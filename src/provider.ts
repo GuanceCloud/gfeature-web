@@ -16,7 +16,7 @@ import { observeBindings, enableContextFailover, hasMember, scopeEvent } from '.
 import type { GFeatureWebConfig } from './config.js';
 import { resolveProviderConfig } from './config.js';
 import { cachedContextKey, contextObject } from './context.js';
-import { bindComposite, GuanceRumBridge, resolutionSource, shouldReportInvalidTrack, trackCandidate } from './guance-rum.js';
+import { bindComposite, GuanceRumBridge, resolutionSource, rumSource, shouldReportInvalidTrack, trackCandidate } from './guance-rum.js';
 import { matchesRuntimeType } from './validation.js';
 import { errorResolution } from './resolution.js';
 import { RemoteRuntime } from './remote-runtime.js';
@@ -43,6 +43,7 @@ export class GFeatureWebProvider implements Provider {
   private readonly telemetry: Telemetry;
   private readonly guanceRum: GuanceRumBridge | undefined;
   private readonly runtime: ProviderRuntime;
+  private readonly sourceDiagnostics;
   private readonly domains = new Set<string | undefined>();
   private initializing: Promise<void> | undefined;
   private readonly remoteInitializations = new Set<Promise<void>>();
@@ -51,6 +52,7 @@ export class GFeatureWebProvider implements Provider {
 
   constructor(config: GFeatureWebConfig) {
     this.config = resolveProviderConfig(config);
+    this.sourceDiagnostics = rumSource(this.config, context => this.runtime.diagnostics(context));
     this.telemetry = new Telemetry(this.config);
     this.guanceRum = this.config.guanceRum
       ? new GuanceRumBridge(this.config.guanceRum, this.metadata, domain => this.domains.add(domain), this.sourceDiagnostics, this.config.logger)
@@ -256,8 +258,6 @@ export class GFeatureWebProvider implements Provider {
     if (!this.guanceRum && resolved.flagMetadata) resolutionSource.set(resolved.flagMetadata, this.sourceDiagnostics);
     return resolved;
   }
-
-  private readonly sourceDiagnostics = (context?: JsonObject) => this.runtime.diagnostics(context);
 }
 
 function details<T extends JsonValue>(result: Resolution<T>): ResolutionDetails<T> {

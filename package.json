@@ -1,6 +1,6 @@
 {
   "name": "@cloudcare/gfeature-web",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "GFeature OpenFeature provider for web browsers",
   "type": "module",
   "main": "./dist/index.js",
@@ -13,6 +13,7 @@
   },
   "files": [
     "dist",
+    "docs/sdk-setup.md",
     "README.md"
   ],
   "engines": {

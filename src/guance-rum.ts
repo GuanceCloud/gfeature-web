@@ -1,6 +1,6 @@
 import { MultiProvider, OpenFeature, type Client } from '@openfeature/web-sdk';
 import type { EvaluationDetails, FlagValue, Hook, HookContext } from '@openfeature/web-sdk';
-import type { GFeatureWebConfig } from './config.js';
+import type { GFeatureWebConfig, ResolvedConfig } from './config.js';
 import { cachedContextKey, contextObject } from './context.js';
 import { canonicalize } from './jcs.js';
 import { hex } from './encoding.js';
@@ -104,9 +104,19 @@ export function resolveGuanceRumConfig(input: GuanceRumConfig): ResolvedGuanceRu
 type GlobalVariant = { owner: symbol; contextId: string; variant: string };
 type Variants = Record<string, string>;
 type VariantField = { key: string; variant: string; order: number };
-type Source = (context?: JsonObject) => Diagnostics;
+type Source = ((context?: JsonObject) => Diagnostics) & { readonly scope: string };
+
+// Providers sharing a RUM client and a business name can read different workspaces.
+export function rumSource(config: ResolvedConfig, diagnostics: (context?: JsonObject) => Diagnostics): Source {
+  const scope = config.clientToken
+    ? 'dataway:' + hex(sha256(JSON.stringify([config.endpoint, config.clientToken, config.applicationId, config.project])))
+    : 'project:' + config.project;
+  return Object.assign(diagnostics, { scope });
+}
+
 export const resolutionSource = new WeakMap<object, Source>();
-type Assignment = Pick<Diagnostics, 'project' | 'environment' | 'revision'> & {
+type Assignment = Pick<Diagnostics, 'environment' | 'revision'> & {
+  scope: string;
   fields: Map<string, { source: Source; variant: string; order: number }>;
 };
 type TrackingHandler = GFeatureWebConfig['trackingHandler'];
@@ -165,14 +175,15 @@ function finishTrack(candidates: TrackCandidate[]): Promise<void> {
     const winner = latestAssignment(group);
     const sender = winner?.send ? winner : group.find(candidate => candidate.send);
     if (!sender?.send) continue;
-    const origin = winner?.origin?.diagnostics ?? (sender.ready ? sender.diagnostics : source.diagnostics);
+    const origin = winner?.origin ?? (sender.ready ? sender : source);
     const fields = group.flatMap(candidate => {
-      const data = candidate.origin?.diagnostics;
-      return data?.project === origin.project && data.environment === origin.environment && data.revision === origin.revision
+      const other = candidate.origin;
+      return other && other.source.scope === origin.source.scope &&
+        other.diagnostics.environment === origin.diagnostics.environment && other.diagnostics.revision === origin.diagnostics.revision
         ? candidate.fields : [];
     });
     // Different children may use the same alias. Its latest evaluation wins.
-    sender.send(origin, variantValues(fields.sort((a, b) => a.order - b.order)));
+    sender.send(origin.diagnostics, variantValues(fields.sort((a, b) => a.order - b.order)));
   }
   const handler = source.handler ?? reporter?.handler ?? candidates.find(candidate => candidate.handler)?.handler;
   return source.commit(handler);
@@ -297,7 +308,7 @@ export class GuanceRumBridge {
     private readonly config: ResolvedGuanceRumConfig,
     private readonly metadata: object,
     observeDomain: (domain?: string) => void,
-    private readonly diagnostics: (context?: JsonObject) => Diagnostics,
+    private readonly diagnostics: Source,
     private readonly logger: GFeatureLogger,
   ) {
     observeTrackingDomain();
@@ -425,7 +436,7 @@ export class GuanceRumBridge {
       if (reason === 'STATIC') outcome = 'DEFAULT';
       if (reason === 'TARGETING_MATCH' && details.flagMetadata?.['gfeature.prerequisite_flag']) outcome = 'PREREQUISITE_FAILED';
     }
-    const id = JSON.stringify([diagnostics.project, diagnostics.environment, subject, revision, context.flagKey, variant, outcome, ruleId]);
+    const id = JSON.stringify([source.scope, diagnostics.environment, subject, revision, context.flagKey, variant, outcome, ruleId]);
     const contextKey = `gfeature_flag_${alias}_variant`;
     const scopeKey = assignmentKey(contextId, context.clientMetadata.domain);
     let scopes = this.variantsByContext.get(scopeKey);
@@ -436,8 +447,8 @@ export class GuanceRumBridge {
     }
     const owner = assignmentOwner(context.clientMetadata.domain, context.providerMetadata);
     let assignment = scopes.get(owner);
-    if (assignment?.revision !== revision || assignment.project !== diagnostics.project || assignment.environment !== diagnostics.environment) {
-      assignment = { project: diagnostics.project, environment: diagnostics.environment, revision, fields: new Map() };
+    if (assignment?.revision !== revision || assignment.scope !== source.scope || assignment.environment !== diagnostics.environment) {
+      assignment = { scope: source.scope, environment: diagnostics.environment, revision, fields: new Map() };
       scopes.set(owner, assignment);
     }
     // The last evaluated, still-current assignment owns the payment callback and metrics.

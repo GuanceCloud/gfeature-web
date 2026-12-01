@@ -5,7 +5,10 @@ These JSON files are implementation-independent release contracts.
 - `evaluator-v1/vectors.json` must produce the exact expected value, variant,
   reason, error code, and rule ID in every language.
 - `integrity-v1/vector.json` must produce the exact checksum and Ed25519
-  signature from the supplied deterministic test seed.
+  signature from the supplied deterministic test seed in legacy offline tests.
+- `snapshot-integrity/backend-checksum.json` exercises checksum-only Backend delivery.
+- `datakit-metrics/delta.json` defines the direct writer’s delta counter and histogram expectations for the five server SDKs.
+- `revision-v1/vector.json` covers revision ordering and content conflicts.
 - `integrity-v1/cache-roundtrip.json` is the legacy signed input rejected by SDKs.
 - `integrity-v1/checksum-roundtrip.json` exercises current cache serialization,
   including explicit empty optional collections. Its

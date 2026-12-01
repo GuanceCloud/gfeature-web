@@ -18,7 +18,8 @@ import {
 import { copyTrustedKeys } from './trusted-keys.js';
 
 export interface GFeatureWebConfig {
-  project: string;
+  /** Optional business name with DataWay. Direct connections use the snapshot project. */
+  project?: string;
   environment: string;
   endpoint?: string;
   /** Browser RUM application ID, sent as public request metadata in DataWay mode. */
@@ -77,7 +78,7 @@ export function resolveConfig(input: GFeatureWebConfig): ResolvedConfig {
   const config: ResolvedConfig = {
     ...(input.applicationId ? { applicationId: input.applicationId } : {}),
     ...(input.clientToken ? { clientToken: input.clientToken } : {}),
-    project: input.project,
+    project: input.project ?? '',
     environment: input.environment,
     endpoint: (input.endpoint ?? '').replace(/\/+$/, ''),
     mode: input.mode ?? Mode.LocalSnapshot,
@@ -116,14 +117,15 @@ export function resolveConfig(input: GFeatureWebConfig): ResolvedConfig {
 export function resolveProviderConfig(input: GFeatureWebConfig): ResolvedConfig {
   const config = resolveConfig(input);
   if (config.endpoint && config.cache instanceof BrowserStorageCache) {
-    config.cache = config.cache.forCredentials(config.endpoint, config.clientToken ?? '', config.project, config.environment);
+    config.cache = config.cache.forCredentials(config.endpoint, config.clientToken ?? '', config.project, config.environment, config.applicationId);
   }
   if (config.clientToken) config.endpoint += '/v1/gfeature';
   return config;
 }
 
 function validateConfig(config: ResolvedConfig): void {
-  if (!config.project || !config.environment) throw new Error('project and environment are required');
+  if (!config.environment) throw new Error('environment is required');
+  if (!config.clientToken && !config.project) throw new Error('project is required for direct access');
   if (config.project === '.' || config.project === '..' || /[\r\n\0]/.test(config.project) ||
       config.environment === '.' || config.environment === '..' || /[\r\n\0]/.test(config.environment)) {
     throw new Error('project and environment must not be dot segments or contain control characters');
