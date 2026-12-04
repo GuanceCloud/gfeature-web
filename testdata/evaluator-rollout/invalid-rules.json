@@ -15,5 +15,11 @@
   {"name": "null exposure", "fields": {"matchTrafficBps": null}},
   {"name": "string exposure", "fields": {"matchTrafficBps": "500"}},
   {"name": "boolean exposure", "fields": {"matchTrafficBps": true}},
-  {"name": "backend-only schedule", "fields": {"rollout": {"stepsBps": [500, 10000], "currentStepIndex": 0}}}
+  {"name": "backend-only schedule", "fields": {"rollout": {"stepsBps": [500, 10000], "currentStepIndex": 0}}},
+  {"name": "invalid version operand: missing", "fields": {"conditions": [{"attribute": "app.version", "operator": "semver_equals"}]}},
+  {"name": "invalid version operand: nonstring", "fields": {"conditions": [{"attribute": "app.version", "operator": "semver_not_equals", "value": 17}]}},
+  {"name": "invalid version operand: leading zero", "fields": {"conditions": [{"attribute": "app.version", "operator": "semver_less_than", "value": "1.09.0"}]}},
+  {"name": "invalid version operand: prerelease leading zero", "fields": {"conditions": [{"attribute": "app.version", "operator": "semver_less_or_equal", "value": "1.2.3-01"}]}},
+  {"name": "invalid version operand: empty identifier", "fields": {"conditions": [{"attribute": "app.version", "operator": "semver_greater_than", "value": "1.0.0-alpha..1"}]}},
+  {"name": "invalid version operand: trailing line break", "fields": {"conditions": [{"attribute": "app.version", "operator": "semver_greater_or_equal", "value": "1.0.0\n"}]}}
 ]}

@@ -1,63 +1,34 @@
 # GFeature OpenFeature Web Provider
 
-Browser provider for the official `@openfeature/web-sdk`.
-
-To send flag exposures and business actions to a Guance RUM application,
-initialize RUM before registering the GFeature Provider. You can initialize
-RUM in the browser entry point or use Beacon Rumable to load it. For flag
-evaluation alone, choose [local snapshot](#read-your-first-flag) or [remote OFREP](#remote-ofrep-mode).
-
-- [Connect GFeature to Guance RUM](#observability-cloud-rum)
-- [Load the RUM SDK with Beacon Rumable](#use-a-rum-sdk-loaded-by-beacon-rumable)
-- [Evaluate a flag locally against the mock](#read-your-first-flag)
-- [Evaluate a flag remotely through DataWay](#remote-ofrep-mode)
+Use this guide to evaluate a published Boolean flag for the current user in your frontend. The Web SDK reads the environment's client view through DataWay and can report evaluations to your Guance RUM application.
 
 ## Observability Cloud RUM
 
-Use RUM alone to count flag reads, track exposures, and attribute a checkout to its variant. These Actions use the configured RUM client directly. Browser OpenTelemetry is optional for applications that also export evaluation spans or SDK metrics.
+### 1. Install the browser packages
 
-### Install GFeature, OpenFeature, and the Guance RUM SDK
+In your frontend project, run:
 
-Install the published package and its browser dependencies in your frontend project.
-
-```bash
-npm install @cloudcare/gfeature-web @openfeature/web-sdk @cloudcare/browser-rum
+```sh
+npm install @cloudcare/gfeature-web@0.5.0 @openfeature/web-sdk@1.9.0 @cloudcare/browser-rum@3.3.5
 ```
 
-To run the examples with the source that accompanies this guide, build the SDK
-from the repository root with Node.js 20.6 or later.
+### 2. Configure your application
 
-```bash
-npm ci
-npm run build
-pack_dir="$(mktemp -d)"
-npm pack --pack-destination "$pack_dir"
-```
+Replace each placeholder, including the angle brackets, with your own value.
 
-In the same shell, change to your frontend project and install the generated tarball:
+| Value | Where to get it |
+| --- | --- |
+| `<DATAWAY_URL>` | Your site's DataWay base URL. |
+| `<ENVIRONMENT_KEY>` | The key of the environment where you published the flag. |
+| `<FLAG_KEY>` | Copy the key from Feature Flags. Choose a published Boolean flag available to the client SDK. |
+| `<YOUR_TARGETING_KEY>` | The stable ID of the user or subject being evaluated. Supply it from your application at runtime. |
+| `<RUM_APP_ID>`, `<RUM_SITE>`, `<CLIENT_TOKEN>` | Open **RUM → Application List**, select or create your Web application, and copy its application ID, public intake site and browser Client Token. Use the token and application ID from the same workspace as the flag. |
 
-```bash
-npm install "$pack_dir"/cloudcare-gfeature-web-*.tgz @openfeature/web-sdk @cloudcare/browser-rum
-```
+<a id="read-your-first-flag"></a>
 
-### Initialize RUM and register GFeature
+### 3. Read your first flag
 
-1. In Guance, open **RUM → Application List → New Application → Web**. Copy
-   the RUM application ID, public RUM intake `site`, and browser Client Token
-   from the Web app's access configuration.
-   [Guance Web application setup](https://docs.guance.com/real-user-monitoring/web/app-access/)
-2. Confirm the client view in your environment contains the published Boolean flag `checkout.v2`. Get the flag configuration endpoint from
-   [GFeature DataWay setup](docs/sdk-setup.md#connect-through-guance-dataway).
-
-Reuse the workspace's browser Client Token and RUM application ID for both
-clients. The RUM `service` option identifies the frontend application, such as
-`checkout-web` in this example. Use the RUM SDK's `site` from the Web app and GFeature's `endpoint`
-from the flag environment. They can be the same URL when both routes are
-served by that site. Initialize RUM once per page. If the app already does
-this, pass its initialized client to `guanceRum.client`. Put this in your
-browser entry point so RUM starts before GFeature. For server-rendered
-applications, run this entry point on the client. Use the current user's
-stable ID for `currentUser.id`.
+Put this code in your client-side entry point. Initialize RUM once. If your app already initializes RUM, pass its existing client to `guanceRum.client`. For an injected client, see [Beacon Rumable](#use-a-rum-sdk-loaded-by-beacon-rumable).
 
 ```ts
 import { datafluxRum } from '@cloudcare/browser-rum';
@@ -65,78 +36,128 @@ import { OpenFeature } from '@openfeature/web-sdk';
 import { GFeatureWebProvider, Mode } from '@cloudcare/gfeature-web';
 
 const applicationId = '<RUM_APP_ID>';
-const clientToken = '<BROWSER_CLIENT_TOKEN>';
+const clientToken = '<CLIENT_TOKEN>';
+const flagKey = '<FLAG_KEY>';
 
-datafluxRum.init({
-  site: '<PUBLIC_RUM_SITE>',
-  applicationId,
-  clientToken,
-  env: 'production',
-  service: 'checkout-web',
-  sessionSampleRate: 100,
-  sessionReplaySampleRate: 0,
-});
+datafluxRum.init({ site: '<RUM_SITE>', applicationId, clientToken });
 
 const provider = new GFeatureWebProvider({
-  endpoint: '<YOUR_DATAWAY_BASE_URL>',
-  project: 'checkout', // Optional business name for telemetry.
+  endpoint: '<DATAWAY_URL>',
+  environment: '<ENVIRONMENT_KEY>',
   mode: Mode.RemoteOfrep,
   applicationId,
   clientToken,
-  environment: '<YOUR_ENVIRONMENT_KEY>',
-  guanceRum: {
-    client: datafluxRum,
-    exposureFlags: { 'checkout.v2': 'checkout_v2' },
-    trackingAttributeKeys: ['currency'],
-  },
+  guanceRum: { client: datafluxRum },
 });
 
-const domain = 'checkout';
-await OpenFeature.setContext(domain, { targetingKey: currentUser.id });
-await OpenFeature.setProviderAndWait(domain, provider);
-const client = OpenFeature.getClient(domain);
-
-// Call when rendering checkout for the current user.
-export function isNewCheckoutEnabled() {
-  return client.getBooleanValue('checkout.v2', false);
-}
-
-// Call once when the application confirms payment.
-export function trackCheckoutCompleted(amount: number, currency: string) {
-  client.track('checkout_completed', { value: amount, currency });
+await OpenFeature.setContext({ targetingKey: '<YOUR_TARGETING_KEY>' });
+await OpenFeature.setProviderAndWait(provider);
+const client = OpenFeature.getClient();
+const result = client.getBooleanDetails(flagKey, false);
+if (result.errorCode) {
+  console.error(result.errorCode, result.errorMessage);
+} else {
+  console.log(result.value, result.variant, result.reason);
 }
 ```
 
-On account switch, await `OpenFeature.setContext(domain, { targetingKey: nextUser.id })`
-before rendering checkout again. Evaluate and track through the same domain
-client. The adapter adds its recorded assignment to the payment Action as
-`gfeature_flag_checkout_v2_variant`. A new user who pays before evaluating
-the flag has no attributed variant.
+Set the context before registration so the bulk request evaluates flags for the current user. If a targeting rule uses additional attributes, include their values in `setContext`. When the user changes, await `OpenFeature.setContext` with the new user's context before the next read.
 
-### Verify exposures and business actions in Guance
+For rules targeting an application version, pass the version as a string under the attribute key configured in Studio. [Application version targeting](docs/sdk-setup.md#target-users-by-application-version)
 
-In the RUM application's **Action** explorer, check `gfeature_flag_evaluation`
-for each read. Find `gfeature_flag_exposure`
-after a successful flag evaluation. Open its details and check
-`gfeature_flag_key=checkout.v2` and `gfeature_variant`. Then complete a
-checkout and find `gfeature_tracking` with
-`gfeature_event_name=checkout_completed`. Check that
-`gfeature_flag_checkout_v2_variant` matches the exposure's `gfeature_variant`
-and that `gfeature_event_value` matches the amount. To test intake before deploying a
-published flag, [send the standalone demo's Actions to your RUM app](https://github.com/GuanceCloud/gfeature-web/tree/HEAD/telemetry-demo).
+### 4. Verify the read and its RUM Action
 
-If no Actions appear, confirm that the app has recent View data and check
-the browser network and RUM initialization. If View data exists, check the flag
-key in `exposureFlags`, confirm the evaluation succeeded, and confirm that
-your checkout handler called `trackCheckoutCompleted()`.
-[Guance Web RUM troubleshooting](https://docs.guance.com/real-user-monitoring/web/faq/)
+1. In the browser's Network panel, find the successful `POST /v1/gfeature/ofrep/v1/evaluate/flags`. Check that the request context contains the current user's targeting key.
+2. In the console, compare the value, variant and reason with your published configuration for that user. A successful read can return `false`. If the SDK reports an error, inspect the error code and message.
+3. In the Web application's RUM **Action** explorer, find `gfeature_flag_evaluation` with `gfeature_flag_key` equal to your Flag Key and `gfeature_outcome=success`. If it is missing, check that the session was sampled and that the same RUM application has recent View data. [Guance Web RUM troubleshooting](https://docs.guance.com/real-user-monitoring/web/faq/)
+
+### Record exposures and business events
+
+To record exposure to a specific flag, add `exposureFlags` to the same provider's RUM options before registration. Replace `<FLAG_ALIAS>` with the field alias you choose for reporting. Start with a lowercase letter and use up to 64 lowercase letters, digits or underscores.
+
+```ts
+guanceRum: {
+  client: datafluxRum,
+  exposureFlags: { [flagKey]: '<FLAG_ALIAS>' },
+},
+```
+
+Read the flag when the user sees the affected feature. In RUM, look for a `gfeature_flag_exposure` Action with the returned variant. Repeated reads of the same assignment are deduplicated. If you also track a business event, call `client.track('<EVENT_NAME>')` in its handler using the same client and context. The resulting `gfeature_tracking` Action includes `gfeature_event_name` and, when an assignment exists, `gfeature_flag_<alias>_variant`.
+
+### Export browser metrics and traces
+
+If the frontend already has OTel, pass its configured providers to the same GFeature provider in [Read your first flag](#read-your-first-flag). For a new frontend, install this matching set of browser packages:
+
+```sh
+npm install @opentelemetry/api@1.9.0 @opentelemetry/sdk-metrics@2.8.0 @opentelemetry/sdk-trace-web@2.8.0 @opentelemetry/exporter-metrics-otlp-http@0.219.0 @opentelemetry/exporter-trace-otlp-http@0.219.0
+```
+
+Create `telemetry.ts` in your frontend. The example uses two same-origin routes on your application that forward OTLP/HTTP JSON to your Collector. Configure that receiver and its upstream credentials on the server. If using a Collector on another origin, set its full HTTPS signal URLs below and allow the frontend origin in the receiver's CORS settings.
+
+```ts
+import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
+import { MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
+import { BatchSpanProcessor, WebTracerProvider } from '@opentelemetry/sdk-trace-web';
+
+export const telemetry = {
+  meterProvider: new MeterProvider({
+    readers: [new PeriodicExportingMetricReader({
+      exporter: new OTLPMetricExporter({ url: new URL('/v1/metrics', location.origin).href }),
+    })],
+  }),
+  tracerProvider: new WebTracerProvider({
+    spanProcessors: [new BatchSpanProcessor(
+      new OTLPTraceExporter({ url: new URL('/v1/traces', location.origin).href }),
+    )],
+  }),
+};
+```
+
+Import `{ telemetry }` from `./telemetry` in the entry point from [Read your first flag](#read-your-first-flag) and add `telemetry,` to the options passed to `new GFeatureWebProvider({ ... })`. Reload the page and read the flag. To verify immediately, run the following in that entry point after the read:
+
+```ts
+await Promise.all([telemetry.meterProvider.forceFlush(), telemetry.tracerProvider.forceFlush()]);
+```
+
+In Network, confirm successful writes to both collector routes. In your telemetry backend, look for the `gfeature.evaluate` span and the `gfeature.evaluations` counter for the flag. In Guance, browser Actions continue to appear in the RUM application.
+
+#### Forward browser OTLP to Guance
+
+If you are setting up a Collector for this example, configure the web server to proxy `/v1/metrics` and `/v1/traces` on the frontend origin to the Collector's OTLP/HTTP receiver on port 4318, preserving the request path. Start the Collector with the following `collector.yaml`. Set `GFEATURE_ENDPOINT` to the DataWay base URL without a trailing slash and `GFEATURE_CLIENT_TOKEN` to the workspace Client Token in the Collector's environment.
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  otlphttp/guance:
+    endpoint: ${env:GFEATURE_ENDPOINT}/otel
+    headers:
+      X-Token: ${env:GFEATURE_CLIENT_TOKEN}
+      To-Headless: "true"
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [otlphttp/guance]
+    traces:
+      receivers: [otlp]
+      exporters: [otlphttp/guance]
+```
+
+Run `otelcol --config=collector.yaml` on the Collector host. After a browser flag read and flush, look for `gfeature.evaluations` in Guance Metrics under `otel_service`, and `gfeature.evaluate` in APM. Filter by the flag key and environment from step 2.
 
 ### Use a RUM SDK loaded by Beacon Rumable
 
 [Beacon Rumable](https://docs.guance.com/beacon/rumable/) can initialize the Web
 RUM SDK through Nginx or IIS. Set up Rumable with the same Web app parameters,
 load its injected SDK before your GFeature entry point, and pass that initialized
-client to the previous example instead of importing and initializing a second
+client to the [first flag read](#read-your-first-flag) instead of importing and initializing a second
 SDK. With the CDN API, use the page's `DATAFLUX_RUM` client and wait for it to
 be ready:
 
@@ -174,12 +195,12 @@ Actions and reported evaluation errors.
 | Global RUM field | Meaning |
 | --- | --- |
 | `gfeature_project` | Project configured in the SDK. Empty when omitted. |
-| `gfeature_environment` | Flag environment, such as `production` |
+| `gfeature_environment` | The configured `<ENVIRONMENT_KEY>` |
 | `gfeature_mode` | `local_snapshot` or `remote_ofrep` |
 | `gfeature_provider_state` | `NOT_READY`, `READY`, `STALE`, or `STOPPING` |
 | `gfeature_revision` | Numeric revision of the loaded configuration |
 | `gfeature_snapshot_source` | `initial`, `cache`, `endpoint`, `remote`, or an empty string before a source is known |
-| `gfeature_flag_<alias>_variant` | Last evaluated variant for a flag in `exposureFlags`. For example, the alias `checkout_v2` produces `gfeature_flag_checkout_v2_variant`. |
+| `gfeature_flag_<alias>_variant` | Last evaluated variant for a flag in `exposureFlags`. |
 
 With `guanceRum.client` configured, the SDK sends one **evaluation Action**
 (`gfeature_flag_evaluation`) for each final OpenFeature read, including repeated
@@ -196,9 +217,9 @@ as a read. The SDK omits the targeting key, evaluation context and flag value.
 
 | Action field | Meaning |
 | --- | --- |
-| `gfeature_flag_key` | Flag key, such as `checkout.v2` |
-| `gfeature_flag_alias` | Alias from `exposureFlags`, such as `checkout_v2` |
-| `gfeature_variant` | Returned variant, such as `on`. A result without a variant clears the flag's assignment and skips the exposure Action. |
+| `gfeature_flag_key` | The evaluated `<FLAG_KEY>` |
+| `gfeature_flag_alias` | Your configured exposure alias |
+| `gfeature_variant` | The returned variant key. A result without a variant clears the flag's assignment and skips the exposure Action. |
 | `gfeature_reason` | OpenFeature evaluation reason, such as `TARGETING_MATCH` or `SPLIT` |
 | `gfeature_rule_id` | Rule ID when the evaluation provides one |
 
@@ -211,16 +232,7 @@ RUM application, configured business name and environment. A page reload starts 
 a targeting key use a shared anonymous subject in that history.
 Filter on `gfeature_reason` and `gfeature_rule_id` to count experiment exposures.
 An exposure is recorded after application validation succeeds. With OpenFeature
-MultiProvider, only the selected result counts as an exposure. When its children
-share a RUM client, one tracking call produces one conversion for the paying
-user when any child enables tracking. A payment uses assignments from the
-paying client's domain, bound provider, and full evaluation context. If two
-children use the same alias within the same connection scope, environment, and revision,
-the payment uses the most recently evaluated variant for that alias. When
-another child sends the RUM action, the action carries the assigning child's
-project, environment, and revision. The SDK payment counter also uses the
-assigning child's project. A single payment invokes the business tracking handler once
-and increments the SDK counter once, including when both children use only OpenTelemetry.
+MultiProvider, only the selected result counts as an exposure. When children share a RUM client and tracking is enabled, one tracking call emits one business event. Its assignments come from the calling client's domain, provider and evaluation context. If multiple children use the same alias in the same connection scope, environment and revision, the most recently evaluated variant applies. The Action carries the assigning child's project, environment and revision. The tracking handler runs once and the SDK counter increments once.
 Local `DEFAULT` and OFREP `STATIC` identify the
 same default assignment for exposure deduplication.
 An exposure served from stale data keeps its original evaluation reason, with
@@ -232,9 +244,9 @@ calls `client.track()`. Set `trackingActionName` to customize the name or
 
 | Action field | Meaning |
 | --- | --- |
-| `gfeature_event_name` | Name passed to `client.track()`, such as `checkout_completed` |
+| `gfeature_event_name` | Event name passed to `client.track()` |
 | `gfeature_event_value` | Numeric value from the event details. Defaults to `0`. |
-| `gfeature_attributes` | Object containing event attributes listed in `trackingAttributeKeys`. Included when at least one matching attribute is present. If the Action record contains JSON text such as `{"currency":"USD"}`, decode it to read the attributes. |
+| `gfeature_attributes` | Object containing event attributes listed in `trackingAttributeKeys`. Included when at least one matching attribute is present. If the Action stores this object as JSON text, decode it to read the attributes. |
 | `gfeature_flag_<alias>_variant` | Variant already evaluated for the subject being tracked. The adapter uses `null` to mask any page-level variant with no assignment for that subject. |
 
 The adapter omits the targeting key, full evaluation context, and raw flag
@@ -284,83 +296,9 @@ connection failures set the span error status and record an exception.
 Browser metrics use the application's OTLP pipeline. In the RUM Action explorer,
 count `gfeature_flag_evaluation` by `gfeature_variant` for reads, including
 repeats. Count `gfeature_flag_exposure` for deduplicated exposures. Filter `action_name=gfeature_tracking` by `gfeature_event_name`
-and group by `gfeature_flag_<alias>_variant` to attribute payments. The native
+and group by `gfeature_flag_<alias>_variant` to see which variant was assigned for each event. The native
 tracking counter records one call with its outcome. The RUM Action carries
-the payment value and the user's assigned variants.
-
-## Read your first flag
-
-This example downloads the bundled mock's snapshot and evaluates `demo.enabled` in the browser.
-Set `endpoint` to the HTTP origin where you started the mock.
-For Guance, follow the [RUM integration](#observability-cloud-rum) above.
-
-Start the [local mock center](docs/sdk-setup.md#start-the-local-mock) in a separate
-terminal. Build the package from the repository root with Node.js 20.6+
-and use Python 3 to serve the example:
-
-```bash
-npm ci
-npm run build
-mkdir -p .test-dist/quickstart
-```
-
-Save this as `.test-dist/quickstart/main.ts` in the SDK root:
-
-```ts
-import { OpenFeature } from '@openfeature/web-sdk';
-import { GFeatureWebProvider, Mode } from '@cloudcare/gfeature-web';
-
-const provider = new GFeatureWebProvider({
-  endpoint: '<YOUR_LOCAL_MOCK_ORIGIN>',
-  mode: Mode.LocalSnapshot,
-  clientToken: 'local-example',
-  applicationId: 'demo-web',
-  project: 'demo',
-  environment: 'development',
-});
-
-try {
-  await OpenFeature.setContext({ targetingKey: 'user-42', plan: 'pro' });
-  await OpenFeature.setProviderAndWait(provider);
-  const result = OpenFeature.getClient().getBooleanDetails('demo.enabled', false);
-  console.log(`${result.value} / ${result.variant} / ${result.reason}`);
-} finally {
-  await OpenFeature.close();
-}
-```
-
-Bundle and serve the example from the same terminal:
-
-```bash
-npm exec -- esbuild .test-dist/quickstart/main.ts --bundle --format=esm --target=es2022 \
-  --outfile=.test-dist/quickstart/main.js
-printf '%s\n' '<!doctype html><meta charset="utf-8"><title>GFeature quickstart</title><script type="module" src="./main.js"></script>' \
-  > .test-dist/quickstart/index.html
-python3 -m http.server 8000 --bind 127.0.0.1 --directory .test-dist/quickstart
-```
-
-Open [the example](http://127.0.0.1:8000/) and check the browser console:
-
-```text
-true / on / TARGETING_MATCH
-```
-
-### Verify flag telemetry locally
-
-The standalone demo shows RUM adapter calls on the page and local
-diagnostics in the browser console. Stop the mock example's web server if it
-is using port 8000. From the repository root, run:
-
-```bash
-npm ci
-npm run demo:telemetry
-python3 -m http.server 8000 --bind 127.0.0.1
-```
-
-Open [the demo](http://127.0.0.1:8000/telemetry-demo/) and open DevTools → Console.
-The demo reads a built-in flag twice. The page shows two `gfeature_flag_evaluation`
-Actions and one `gfeature_flag_exposure`. Click the checkout button to see
-`gfeature_tracking` with the assigned variant. [Demo walkthrough](https://github.com/GuanceCloud/gfeature-web/tree/HEAD/telemetry-demo)
+the event value and the user's assigned variants.
 
 ## Local snapshot mode
 
@@ -372,22 +310,7 @@ triggers a best-effort refresh.
 
 ### Browser storage and snapshot integrity
 
-This example caches snapshots from the local mock. Only use browser snapshots
-for rules and variants that every user of the application may inspect.
-
-```ts
-import { BrowserStorageCache, GFeatureWebProvider, Mode } from '@cloudcare/gfeature-web';
-
-const provider = new GFeatureWebProvider({
-  endpoint: '<YOUR_LOCAL_MOCK_ORIGIN>',
-  mode: Mode.LocalSnapshot,
-  project: 'demo',
-  environment: 'development',
-  clientToken: 'local-example',
-  applicationId: 'demo-web',
-  cache: new BrowserStorageCache(window.localStorage, 'demo', 'development'),
-});
-```
+A compatible center can provide snapshots containing browser-visible rules. To persist them, supply a `BrowserStorageCache` in the provider's `cache` option, using your center's project and environment keys.
 
 The SDK accepts checksum-only delivery. Signed snapshots, nonempty trust bundles and attempts to enable Ed25519 verification are rejected.
 
@@ -418,44 +341,7 @@ new context, `setProviderAndWait` waits for its bulk results. A named client
 inheriting the default provider can also use `setContext(domain, context)`
 to load its own results. It continues to follow replacements of the default provider.
 
-Use this mode for Guance DataWay browser integration. In your browser entry
-point, supply your workspace settings and a Boolean flag published to the
-client view. Use the active user’s stable ID as the targeting key in your application.
-For a local run, use the same mock settings and bundling steps
-as the [local example](#read-your-first-flag). Both examples print
-`true / on / TARGETING_MATCH` against the bundled mock.
-
-```ts
-import { OpenFeature } from '@openfeature/web-sdk';
-import {
-  GFeatureWebProvider,
-  Mode,
-} from '@cloudcare/gfeature-web';
-
-const provider = new GFeatureWebProvider({
-  endpoint: '<YOUR_DATAWAY_BASE_URL>',
-  clientToken: '<YOUR_WORKSPACE_CLIENT_TOKEN>',
-  applicationId: '<YOUR_RUM_APP_ID>',
-  environment: '<YOUR_ENVIRONMENT_KEY>',
-  mode: Mode.RemoteOfrep,
-});
-
-try {
-  await OpenFeature.setContext({ targetingKey: 'user-42', plan: 'pro' });
-  await OpenFeature.setProviderAndWait(provider);
-  const result = OpenFeature.getClient().getBooleanDetails('demo.enabled', false);
-  console.log(`${result.value} / ${result.variant} / ${result.reason}`);
-} finally {
-  await OpenFeature.close();
-}
-```
-
-For Kodo, supply the workspace Client Token, the published environment and a
-registered RUM application ID. The SDK uses remote OFREP to read the client view.
-Set the optional `project` to a name such as `checkout` or `growth-experiment`
-to label telemetry. Kodo derives the workspace from the Client Token for both
-named and unnamed connections. To target a flag by a business attribute, pass
-that attribute separately in `OpenFeature.setContext()`.
+For Guance DataWay, use `Mode.RemoteOfrep` and a registered RUM application ID as shown in [Read your first flag](#read-your-first-flag). The optional `project` sets a business name for telemetry. Kodo identifies the workspace from the Client Token.
 
 A non-empty `targetingKey` is required before remote initialization. Remote
 results are deliberately not persisted because they are user-context-specific.
@@ -471,22 +357,14 @@ in-memory map, bulk responses must include a positive safe-integer
 Use a public workspace Client Token in browser code. Direct-center
 integrations can supply a per-request `tokenSource`. Keep admin credentials on the server.
 
-Use the [remote example](#remote-ofrep-mode) with the same application ID as Guance RUM.
+Use the [first flag read](#read-your-first-flag) with the same application ID as Guance RUM.
 The SDK sends `X-Token` for authentication and `X-Application-Id` to identify
 the browser application. Kodo evaluates the client view for the authenticated
 workspace and environment after checking that the application belongs to the workspace. Guance RUM supplies the same application ID on
 events through its own `applicationId` setting.
 See the [DataWay setup](docs/sdk-setup.md#connect-through-guance-dataway).
 
-When using the local mock, allow the application's origin:
-
-```bash
-go run ./cmd/gfeature-center \
-  -seed center/seed.json \
-  -listen :8080 \
-  -client-token local-example \
-  -cors-allowed-origins https://app.example.com
-```
+For a center you host yourself, allow the exact origin where your frontend runs.
 
 Multiple exact origins are comma-separated. `*` exists for local development
 only. CORS applies to health, runtime snapshot/SSE, and OFREP endpoints; admin
@@ -513,7 +391,6 @@ The suite executes the unchanged evaluator and integrity vectors, tests local
 cache/SSE and remote static-context behavior, builds declarations, creates a
 browser bundle, inspects the npm tarball contents, and executes the bundle in
 Google Chrome.
-
 
 When a snapshot request is refused or a published view is explicitly empty, the
 provider stops evaluating the previous snapshot. The built-in cache records the

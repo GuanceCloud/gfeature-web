@@ -1,6 +1,6 @@
 {
   "name": "@cloudcare/gfeature-web",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "GFeature OpenFeature provider for web browsers",
   "type": "module",
   "main": "./dist/index.js",
@@ -25,8 +25,7 @@
     "package:smoke": "node scripts/npm-package-smoke.mjs .",
     "smoke:build": "esbuild browser-smoke/main.ts --bundle --format=esm --target=es2022 --outfile=browser-smoke/bundle.js",
     "smoke:chrome": "npm run smoke:build && node scripts/chrome-smoke.mjs",
-    "verify": "npm run test && npm run build && npm run package:smoke && npm run smoke:build",
-    "demo:telemetry": "npm run build && esbuild telemetry-demo/main.ts --bundle --format=esm --target=es2022 --outfile=telemetry-demo/dist/main.js"
+    "verify": "npm run test && npm run build && npm run package:smoke && npm run smoke:build"
   },
   "peerDependencies": {
     "@cloudcare/browser-rum": "^3.3.0",
@@ -44,7 +43,6 @@
     "@cloudcare/browser-rum": "3.3.5",
     "@openfeature/web-sdk": "1.9.0",
     "@opentelemetry/sdk-metrics": "^2.12.1",
-    "@opentelemetry/sdk-trace-web": "^2.12.1",
     "@types/node": "^20.0.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.9.0"

@@ -4,8 +4,11 @@ import { parseRfc3339Micros } from './rfc3339.js';
 import type { JsonObject } from './types.js';
 import { EVALUATOR_VERSION, SNAPSHOT_SCHEMA_VERSION } from './version.js';
 
+import { parseVersion, versionOperators } from './semver.js';
+
 export const MAX_PREREQUISITE_DEPTH = 64;
 const operators = new Set([
+  ...versionOperators,
   'equals', 'not_equals', 'starts_with', 'ends_with', 'greater_than',
   'greater_or_equal', 'less_than', 'less_or_equal', 'in', 'not_in', 'exists',
 ]);
@@ -118,6 +121,7 @@ function validateCondition(value: unknown): void {
   const operator = value.operator;
   if (['equals', 'not_equals'].includes(operator) && value.value == null) throw new Error(`operator ${operator} requires value`);
   if (['starts_with', 'ends_with'].includes(operator) && typeof value.value !== 'string') throw new Error(`operator ${operator} requires a string value`);
+  if (versionOperators.has(operator) && !parseVersion(value.value)) throw new Error(`operator ${operator} requires a valid version string`);
   if (['greater_than', 'greater_or_equal', 'less_than', 'less_or_equal'].includes(operator) && !finiteNumber(value.value)) throw new Error(`operator ${operator} requires a numeric value`);
   if (['in', 'not_in'].includes(operator) && (!Array.isArray(value.values) || !value.values.length)) throw new Error(`operator ${operator} requires values`);
   if (value.value !== undefined) validateJsonValue(value.value, 'condition value');

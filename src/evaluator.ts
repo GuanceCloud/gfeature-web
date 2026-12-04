@@ -3,6 +3,7 @@ import { isObject } from './schema.js';
 import { parseRfc3339Micros } from './rfc3339.js';
 import { sha256 } from './sha256.js';
 import type { JsonObject, JsonValue, Resolution } from './types.js';
+import { matchesVersion, versionOperators } from './semver.js';
 import { matchesRuntimeType, MAX_PREREQUISITE_DEPTH } from './validation.js';
 
 export function evaluate<T extends JsonValue>(snapshot: JsonObject, flagKey: string, defaultValue: T, context: JsonObject = {}, now = new Date()): Resolution<T> {
@@ -142,6 +143,7 @@ function conditionMatches(condition: JsonObject, context: JsonObject): boolean {
   if (!exists) return false;
   const left = context[attribute];
   const right = condition.value;
+  if (versionOperators.has(operator)) return matchesVersion(operator, left, right);
   if (operator === 'equals') return valuesEqual(left, right);
   if (operator === 'not_equals') return !valuesEqual(left, right);
   if (operator === 'in') return ((condition.values ?? []) as JsonValue[]).some((value) => valuesEqual(left, value));

@@ -4,7 +4,22 @@
   "project": "rollout",
   "environment": "test",
   "revision": 41,
+  "segments": {
+    "version-users": {"key": "version-users", "conditions": [{"attribute": "equals", "operator": "semver_equals", "value": "1.9"}]}
+  },
   "flags": {
+    "version-targeting": {
+      "key": "version-targeting", "type": "string", "enabled": true, "offVariant": "control",
+      "variants": {"control": "old", "treatment": "new"},
+      "rules": [
+        {"id": "equals", "segment": "version-users", "serve": {"variant": "treatment"}},
+        {"id": "not_equals", "conditions": [{"attribute": "not_equals", "operator": "semver_not_equals", "value": "1.9.0"}], "serve": {"variant": "treatment"}},
+        {"id": "less_than", "conditions": [{"attribute": "less_than", "operator": "semver_less_than", "value": "1.9.0"}], "serve": {"variant": "treatment"}},
+        {"id": "less_or_equal", "conditions": [{"attribute": "less_or_equal", "operator": "semver_less_or_equal", "value": "1.9.0-rc.10"}], "serve": {"variant": "treatment"}},
+        {"id": "greater_than", "conditions": [{"attribute": "greater_than", "operator": "semver_greater_than", "value": "9007199254740992.0.0"}], "serve": {"variant": "treatment"}},
+        {"id": "greater_or_equal", "conditionGroups": [[{"attribute": "greater_or_equal", "operator": "semver_greater_or_equal", "value": "1.9.0.0"}]], "serve": {"variant": "treatment"}}
+      ]
+    },
     "demo.order_details_v2": {
       "key": "demo.order_details_v2",
       "type": "string",

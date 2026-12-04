@@ -121,6 +121,10 @@
       "anyOf": [{"required": ["start"]}, {"required": ["end"]}],
       "additionalProperties": false
     },
+    "versionString": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*))*(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*))*)?(?:\\+[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*)?(?![\\s\\S])"
+    },
     "condition": {
       "type": "object",
       "required": ["attribute", "operator"],
@@ -129,7 +133,9 @@
         "operator": {
           "enum": [
             "equals", "not_equals", "in", "not_in", "starts_with", "ends_with",
-            "greater_than", "greater_or_equal", "less_than", "less_or_equal", "exists"
+            "greater_than", "greater_or_equal", "less_than", "less_or_equal", "exists",
+            "semver_equals", "semver_not_equals", "semver_less_than",
+            "semver_less_or_equal", "semver_greater_than", "semver_greater_or_equal"
           ]
         },
         "value": true,
@@ -147,6 +153,10 @@
         {
           "if": {"properties": {"operator": {"enum": ["greater_than", "greater_or_equal", "less_than", "less_or_equal"]}}},
           "then": {"required": ["value"], "properties": {"value": {"type": "number"}}}
+        },
+        {
+          "if": {"properties": {"operator": {"enum": ["semver_equals", "semver_not_equals", "semver_less_than", "semver_less_or_equal", "semver_greater_than", "semver_greater_or_equal"]}}},
+          "then": {"required": ["value"], "properties": {"value": {"$ref": "#/$defs/versionString"}}}
         },
         {
           "if": {"properties": {"operator": {"enum": ["in", "not_in"]}}},
