@@ -30,6 +30,7 @@ try {
           key: 'greeting',
           type: 'boolean',
           enabled: true,
+          metadata: { 'gfeature.flag_version': 'R4' },
           offVariant: 'off',
           variants: { on: true, preview: true, off: false },
           rules: [
@@ -50,7 +51,7 @@ try {
     if (!details.value || details.variant !== variant || details.reason !== 'TARGETING_MATCH') {
       throw new Error(`unexpected resolution: ${JSON.stringify(details)}`);
     }
-    if (rumContext.get('gfeature_revision') !== 1 || rumContext.get('gfeature_flag_greeting_variant') !== variant) {
+    if (rumContext.has('gfeature_snapshot_revision') || rumContext.get('gfeature_flag_greeting_variant') !== variant) {
       throw new Error(`unexpected RUM context: ${JSON.stringify(Object.fromEntries(rumContext))}`);
     }
     client.getBooleanValue('greeting', false);
@@ -58,7 +59,8 @@ try {
     const actions = rumActions.slice(start);
     const evaluations = actions.filter(action => action.name === 'gfeature_flag_evaluation');
     const [exposure, payment] = actions.filter(action => action.name !== 'gfeature_flag_evaluation');
-    if (actions.length !== 4 || evaluations.length !== 2 || evaluations.some(a => a.context?.gfeature_variant !== variant)
+    if (actions.length !== 4 || evaluations.length !== 2 || evaluations.some(a =>
+      a.context?.gfeature_variant !== variant || a.context.gfeature_snapshot_revision !== 1 || a.context.gfeature_flag_version !== 'R4')
       || exposure?.name !== 'gfeature_flag_exposure' || exposure.context?.gfeature_variant !== variant
       || payment?.name !== 'gfeature_tracking' || payment.context?.gfeature_event_name !== 'paid'
       || payment.context.gfeature_flag_greeting_variant !== variant || payment.context.gfeature_event_value !== amount) {

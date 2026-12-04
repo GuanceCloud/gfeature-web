@@ -57,7 +57,7 @@ When a published rule compares application versions, pass the current applicatio
 {"targetingKey": "<YOUR_TARGETING_KEY>", "app.version": "<APP_VERSION>"}
 ```
 
-Use your usual flag read method. SDK 0.5.0 evaluates six version comparisons locally: equal, unequal, earlier, earlier or equal, later, and later or equal. Remote evaluation requires a service running the updated evaluator. Missing or malformed context versions leave that condition unmatched, including “unequal”.
+Use your usual flag read method. Since 0.5.0, SDKs evaluate six version comparisons locally: equal, unequal, earlier, earlier or equal, later, and later or equal. Remote evaluation requires a service running the updated evaluator. Missing or malformed context versions leave that condition unmatched, including “unequal”.
 
 Version precedence follows Studio. Numeric core components are compared in order, with missing trailing components treated as zero (`1.2` equals `1.2.0`; `18.0.0.1` follows `18`). Pre-releases precede the corresponding final release, and build metadata after `+` has no effect on comparisons.
 
@@ -180,17 +180,47 @@ Use RUM Actions for browser flag reads, exposures and business events. Use
 the configured server metrics writer for server-side counts. Applications that export OpenTelemetry
 traces can also inspect individual evaluations in APM.
 
-Successful Go evaluation spans also include `gfeature_snapshot_revision` after
-DataKit mapping. It records the revision actually used for that evaluation;
-failed resolutions have no revision attribute. GFeature does not currently
-post an `sdk_observed` event to Backend or Kodo.
+### Evaluation metadata
+
+SDK 0.6.0 exports metadata from the individual evaluation result.
+`gfeature_flag_version` identifies the flag release (for example `R4`).
+`gfeature_snapshot_revision` identifies the environment snapshot or remote batch that supplied the result (for example `142`).
+If an evaluation has no version metadata, its event omits those fields, even when the provider has since loaded a newer revision.
+The OpenFeature result continues to use the original dotted keys.
+
+Evaluation spans, server evaluation logs, and Web RUM evaluation/exposure Actions include scalar result metadata.
+Known keys such as `gfeature.rule_id` become `gfeature_rule_id`. Custom keys use `gfeature_meta_` followed by the original key with each byte outside ASCII `a-z0-9` encoded as an underscore and two lowercase hex digits. For example `owner` becomes `gfeature_meta_owner`, `a.b` becomes `gfeature_meta_a_2eb`, and `a_b` becomes `gfeature_meta_a_5fb`.
+An exposure reserves `gfeature_rule_id` for an eligible matched rule. A flag-defined rule ID on a default result is preserved as `gfeature_meta_gfeature_2erule_5fid` on that exposure.
+
+The evaluation counter and duration histogram use these four original metadata keys by default.
+`gfeature.flag_version`, `gfeature.snapshot_revision`, `gfeature.source`, and `gfeature.rule_id`.
+To add dimensions, pass original keys in the telemetry configuration using
+Go `MetricMetadataKeys`, Python `metric_metadata_keys`, Java/Node/PHP/Web `metricMetadataKeys`.
+For example `["owner"]` enables the `gfeature_meta_owner` metric tag. Keep high-cardinality fields such as `gfeature.snapshot_age_ms` on individual events unless you need a series per value. Metadata string values over 512 UTF-8 bytes are omitted from metric dimensions so other dimensions and counts still reach the writer. Application/exporter limits on individual events still apply.
+
+When upgrading from 0.5.0 to 0.6.0, migrate dashboards, alerts and Collector processors that read snapshot revision.
+
+| Signal | 0.5.0 | 0.6.0 |
+| --- | --- | --- |
+| Web RUM | `gfeature_revision` in global context | `gfeature_snapshot_revision` on evaluation and exposure Actions and reported evaluation errors when present in the result. Tracking Actions carry the revision of their provider context. |
+| Go raw OTLP evaluation span | `gfeature.snapshot_revision` | `gfeature_snapshot_revision` |
+
+Across a rolling upgrade, read the appropriate field for each SDK version. The 0.6.0 SDK omits the revision when the evaluation result supplies none.
+
+To count delta evaluations by flag release and snapshot, select the time range in Guance and run this query.
+
+```dql
+M::otel_service:(SUM(`gfeature.evaluations`)) {
+  `feature_flag_key` = '<FLAG_KEY>', `__temporality` = 'delta'
+} BY `gfeature_flag_version`, `gfeature_snapshot_revision`
+```
 
 | Question | Guance signal | Fields to use |
 | --- | --- | --- |
 | Which variant did the SDK return? | APM span with `resource=gfeature.evaluate` | `feature_flag_key`, `feature_flag_result_variant`, `feature_flag_result_reason`, `gfeature_mode` |
 | How often was each group evaluated? | Server measurement `otel_service`, field `gfeature.evaluations` | Filter by `gfeature_environment`, flag key and `gfeature_outcome=success`. Add a `gfeature_project` filter only for an explicitly configured SDK business name. A business `context.project` is not automatically exported as this tag. Group by `feature_flag_result_variant`. Repeated evaluations by the same user each count. |
 | How often did a Web client read a flag? | RUM Action with `action_name=gfeature_flag_evaluation` | Count Actions by `gfeature_flag_key` and `gfeature_variant`. Filter on `gfeature_outcome=success` for successful reads. |
-| Which Web exposures were recorded? | RUM Action with `action_name=gfeature_flag_exposure` | Filter by `app_id` and `gfeature_flag_key`. Group by `gfeature_variant`. Use `gfeature_revision`, `gfeature_reason`, and `gfeature_rule_id` to select the experiment. The Web adapter deduplicates exposures. |
+| Which Web exposures were recorded? | RUM Action with `action_name=gfeature_flag_exposure` | Filter by `app_id` and `gfeature_flag_key`. Group by `gfeature_variant`. Use `gfeature_snapshot_revision`, `gfeature_reason`, and `gfeature_rule_id` to select the experiment. The Web adapter deduplicates exposures. |
 | How many payment calls succeeded? | Server measurement `otel_service`, field `gfeature.tracking.events` | Filter by `gfeature_tracking_name` (the name passed to `track`) and `gfeature_outcome=success`. Each successful call adds one, regardless of payment amount. |
 | Which Web group gets a payment? | RUM Action with `action_name=gfeature_tracking` | Filter by `gfeature_event_name`. Group by `gfeature_flag_<alias>_variant`. Use `gfeature_event_value` for the numeric value passed to `track`. |
 

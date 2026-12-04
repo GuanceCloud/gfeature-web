@@ -9,7 +9,7 @@ Use this guide to evaluate a published Boolean flag for the current user in your
 In your frontend project, run:
 
 ```sh
-npm install @cloudcare/gfeature-web@0.5.0 @openfeature/web-sdk@1.9.0 @cloudcare/browser-rum@3.3.5
+npm install @cloudcare/gfeature-web@0.6.0 @openfeature/web-sdk@1.9.0 @cloudcare/browser-rum@3.3.5
 ```
 
 ### 2. Configure your application
@@ -188,7 +188,7 @@ GFeature provider.
 
 ### What the adapter sends
 
-The adapter writes the following fields to the Guance Web RUM SDK. The six
+The adapter writes the following fields to the Guance Web RUM SDK. The five
 provider fields are set on the global RUM context and included in GFeature
 Actions and reported evaluation errors.
 
@@ -198,7 +198,6 @@ Actions and reported evaluation errors.
 | `gfeature_environment` | The configured `<ENVIRONMENT_KEY>` |
 | `gfeature_mode` | `local_snapshot` or `remote_ofrep` |
 | `gfeature_provider_state` | `NOT_READY`, `READY`, `STALE`, or `STOPPING` |
-| `gfeature_revision` | Numeric revision of the loaded configuration |
 | `gfeature_snapshot_source` | `initial`, `cache`, `endpoint`, `remote`, or an empty string before a source is known |
 | `gfeature_flag_<alias>_variant` | Last evaluated variant for a flag in `exposureFlags`. |
 
@@ -211,6 +210,13 @@ or a result without a variant). A MultiProvider reports the selected GFeature
 result once. Reading the remote batch into the SDK cache emits no evaluation
 action. An application calling an SDK getter to warm up its own cache counts
 as a read. The SDK omits the targeting key, evaluation context and flag value.
+
+SDK 0.6.0 adds event-scoped metadata, including
+`gfeature_flag_version` and `gfeature_snapshot_revision`, to the evaluation and
+exposure Actions and to reported evaluation errors when the result carries them.
+Tracking Actions carry the revision of the corresponding provider context.
+The earlier RUM SDK adapter emitted `gfeature_revision`.
+[Metadata fields, metric dimensions and query migration](docs/sdk-setup.md#evaluation-metadata)
 
 **Exposure Action** defaults to `gfeature_flag_exposure`. Set
 `exposureActionName` to customize the Action name.
@@ -252,8 +258,7 @@ calls `client.track()`. Set `trackingActionName` to customize the name or
 The adapter omits the targeting key, full evaluation context, and raw flag
 values. RUM API failures are logged and flag evaluation continues.
 `reportEvaluationErrors` is disabled by default and uses the RUM client's
-`addError` API when enabled, attaching `gfeature_flag_key` with the six
-provider fields. A failed evaluation clears the affected flag's
+`addError` API when enabled, attaching `gfeature_flag_key` with the provider fields and the evaluation metadata. A failed evaluation clears the affected flag's
 variant for that subject from RUM context. A targeting-key change clears the
 old subject's assignments. A revision change clears all assignments for the
 Provider. On close, the Provider removes GFeature global context when the

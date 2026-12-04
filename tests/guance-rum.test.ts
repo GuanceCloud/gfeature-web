@@ -1,5 +1,6 @@
 import { withChecksum } from './checksum.js';
 import assert from 'node:assert/strict';
+import { INVALID_SPAN_CONTEXT, ProxyTracerProvider, trace, type Attributes } from '@opentelemetry/api';
 import { InMemoryMetricExporter, AggregationTemporality, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -308,7 +309,7 @@ test('Guance RUM integration syncs context, deduplicates exposures, and bridges 
     await OpenFeature.setProviderAndWait(provider);
     assert.equal(rum.context.get('gfeature_project'), 'conformance');
     assert.equal(rum.context.get('gfeature_environment'), 'test');
-    assert.equal(rum.context.get('gfeature_revision'), snapshot.revision);
+    assert.equal(rum.context.has('gfeature_snapshot_revision'), false);
     assert.equal(rum.context.get('gfeature_provider_state'), 'READY');
 
     const client = OpenFeature.getClient();
@@ -350,7 +351,7 @@ test('Guance RUM integration syncs context, deduplicates exposures, and bridges 
     assert.equal(exposures().length, 2);
 
     await provider.refresh();
-    assert.equal(rum.context.get('gfeature_revision'), refreshedSnapshot.revision);
+    assert.equal(rum.context.has('gfeature_snapshot_revision'), false);
     assert.equal(rum.context.has('gfeature_flag_rollout_variant'), false);
     client.getBooleanDetails('rollout', false);
     assert.equal(exposures().length, 3);
@@ -482,13 +483,14 @@ test('Guance RUM configuration is copied and rejects unsafe adapters', () => {
 
 test('a remote revision-only refresh updates RUM without emitting a flag change', async () => {
   const rum = new RumMock();
-  let revision = 1;
+  let revision = 142;
+  let version = 'R4';
   let changes = 0;
   const provider = new GFeatureWebProvider({
     project: 'shop', environment: 'test', endpoint: 'https://flags.example.test', mode: Mode.RemoteOfrep,
     disableSse: true, disableRemoteHealthCheck: true, telemetry: { disabled: true },
     transport: { async fetch() { return Response.json({ metadata: { revision },
-      flags: [{ key: 'checkout', value: 'treatment', variant: 'B', reason: 'SPLIT' }],
+      flags: [{ key: 'checkout', value: 'treatment', variant: 'B', reason: 'SPLIT', metadata: { 'gfeature.flag_version': version } }],
     }); } },
     guanceRum: { client: rum, exposureFlags: { checkout: 'checkout' } },
   });
@@ -501,13 +503,19 @@ test('a remote revision-only refresh updates RUM without emitting a flag change'
     revision++;
     await provider.refresh();
     assert.equal(changes, 0);
-    assert.equal(rum.context.get('gfeature_revision'), 2);
+    assert.equal(rum.context.has('gfeature_snapshot_revision'), false);
     assert.equal(rum.context.has('gfeature_flag_checkout_variant'), false);
     client.track('paid');
-    assert.equal(rum.actions.at(-1)?.context.gfeature_revision, 2);
+    assert.equal(rum.actions.at(-1)?.context.gfeature_snapshot_revision, 143);
     client.getStringDetails('checkout', 'control');
     assert.equal(rum.actions.at(-1)?.name, 'gfeature_flag_exposure');
-    assert.equal(rum.actions.at(-1)?.context.gfeature_revision, 2);
+    assert.equal(rum.actions.at(-1)?.context.gfeature_snapshot_revision, 143);
+    revision++;
+    version = 'R5';
+    await provider.refresh();
+    client.getStringDetails('checkout', 'control');
+    assert.deepEqual(rum.evaluations.map(e => [e.gfeature_flag_version, e.gfeature_snapshot_revision]),
+      [['R4', 142], ['R4', 143], ['R5', 144]]);
   } finally { await OpenFeature.close(); }
 });
 
@@ -530,6 +538,7 @@ test('a fallback and two eligible rules sharing the control variant each emit on
       await OpenFeature.setContext({ targetingKey: 'member', stage });
       assert.equal(OpenFeature.getClient().getStringValue('checkout', 'fallback'), 'control');
     }
+    assert.equal(rum.actions[0]?.context.gfeature_meta_gfeature_2erule_5fid, 'flag-level-metadata');
     assert.deepEqual(rum.actions.map(({ context }) => [context.gfeature_reason, context.gfeature_rule_id]), [
       ['DEFAULT', undefined], ['SPLIT', 'one'], ['SPLIT', 'two'],
     ]);
@@ -564,7 +573,7 @@ test('checkout keeps its exposure through a failed refresh and attributes paymen
     client.track('paid', { value: 7 });
 
     const exposures = rum.actions.filter(action => action.name === 'gfeature_flag_exposure');
-    assert.deepEqual(exposures.map(({ context }) => [context.gfeature_revision, context.gfeature_variant]),
+    assert.deepEqual(exposures.map(({ context }) => [context.gfeature_snapshot_revision, context.gfeature_variant]),
       [[1, 'A'], [2, 'B']]);
     const payments = rum.actions.filter(action => action.name === 'gfeature_tracking');
     assert.deepEqual(payments.map(({ context }) => [context.gfeature_event_value, context.gfeature_flag_checkout_variant ?? null]),
@@ -667,10 +676,10 @@ test('a remote domain keeps its exposure, conversion and error revision while an
     await OpenFeature.setContext('two', { targetingKey: 'other' });
     assert.equal(one.getStringDetails('absent', '').errorCode, 'FLAG_NOT_FOUND');
     assert.equal(OpenFeature.getClient('two').getStringDetails('absent', '').errorCode, 'FLAG_NOT_FOUND');
-    assert.deepEqual(rum.errors.map(e => e.context.gfeature_revision), [1, 1, 2]);
+    assert.deepEqual(rum.errors.map(e => e.context.gfeature_snapshot_revision), [1, 1, 2]);
     one.track('paid');
     one.getStringValue('checkout', '');
-    assert.deepEqual(rum.actions.map(a => [a.name, a.context.gfeature_revision, a.context.gfeature_flag_checkout_variant]),
+    assert.deepEqual(rum.actions.map(a => [a.name, a.context.gfeature_snapshot_revision, a.context.gfeature_flag_checkout_variant]),
       [['gfeature_flag_exposure', 1, 'B'], ['gfeature_tracking', 1, 'B']]);
   } finally { await OpenFeature.close(); }
 });
@@ -693,9 +702,9 @@ test('RUM counts each final SDK read, including unlisted flags and errors, witho
     c.getBooleanValue('checkout', false);
     c.getNumberValue('absent', -1);
     assert.deepEqual(rum.evaluations.map(a =>
-      [a.gfeature_project, a.gfeature_environment, a.gfeature_flag_key, a.gfeature_variant, a.gfeature_outcome, a.gfeature_revision]), [
+      [a.gfeature_project, a.gfeature_environment, a.gfeature_flag_key, a.gfeature_variant, a.gfeature_outcome, a.gfeature_snapshot_revision]), [
       ['shop', 'test', 'checkout', 'B', 'success', 1], ['shop', 'test', 'checkout', 'B', 'success', 1],
-      ['shop', 'test', 'checkout', '', 'error', 1], ['shop', 'test', 'absent', '', 'error', 1],
+      ['shop', 'test', 'checkout', '', 'error', undefined], ['shop', 'test', 'absent', '', 'error', undefined],
     ]);
     assert.equal(rum.actions.length, 0);
     assert.equal(JSON.stringify(rum.evaluations).includes('private-buyer'), false);
@@ -799,7 +808,7 @@ for (const rumOnPrimary of [true, false]) {
         assert.deepEqual(rum.actions.map(a => a.name), ['gfeature_flag_exposure', 'gfeature_flag_exposure', 'gfeature_tracking']);
         const fields = () => {
           const action = rum.actions.at(-1)!.context;
-          return [action.gfeature_revision, action.gfeature_flag_checkout_variant ?? null, action.gfeature_flag_price_variant ?? null];
+          return [action.gfeature_snapshot_revision, action.gfeature_flag_checkout_variant ?? null, action.gfeature_flag_price_variant ?? null];
         };
         assert.deepEqual(fields(), [1, 'A', 'B']);
         revision++;
@@ -837,7 +846,7 @@ for (const scenario of ['one bridge', 'two projects', 'two revisions']) {
         assert.equal(client.getStringDetails(key, '').variant, checkout ? 'A' : 'B');
         client.track('paid');
         const action = rum.actions.at(-1)!.context;
-        assert.deepEqual([action.gfeature_project, action.gfeature_revision,
+        assert.deepEqual([action.gfeature_project, action.gfeature_snapshot_revision,
           action.gfeature_flag_checkout_variant ?? null, action.gfeature_flag_price_variant ?? null],
           checkout ? ['shop', 1, 'A', null] : [project, revision, null, 'B']);
       }
@@ -891,7 +900,7 @@ for (const retiring of ['desk', 'phone']) {
       const desktop = common();
       await OpenFeature.setProviderAndWait('phone', shopProvider(rum, 'B', { project: 'mobile' }), context);
       const mobile = common();
-      assert.equal(Object.keys(desktop).length, 6);
+      assert.equal(Object.keys(desktop).length, 5);
       assert.equal(mobile.gfeature_project, 'mobile');
       const kept = OpenFeature.getClient(retiring === 'desk' ? 'phone' : 'desk');
       const variant = kept.getStringDetails('checkout', '').variant;
@@ -972,7 +981,7 @@ test('a reporting child sends the fallback assignment with its original project 
     assert.equal(client.getStringDetails('checkout', '').variant, 'B');
     client.track('paid');
     assert.deepEqual(rum.actions.map(a =>
-      [a.name, a.context.gfeature_project, a.context.gfeature_revision, a.context.gfeature_flag_checkout_variant]),
+      [a.name, a.context.gfeature_project, a.context.gfeature_snapshot_revision, a.context.gfeature_flag_checkout_variant]),
       [['gfeature_flag_exposure', 'shop-new', 2, 'B'], ['gfeature_tracking', 'shop-new', 2, 'B']]);
     await OpenFeature.close();
     assert.deepEqual(handled, ['paid']);
@@ -1640,4 +1649,53 @@ test('replacing a standalone third-party binding leaves its composite fallback o
     assert.equal(payments, 1);
   } finally { await OpenFeature.clearProviders(); }
   assert.equal(closes, 1);
+});
+
+test('evaluation metadata comes from the returned flag and extra metric dimensions are opt-in', async () => {
+  const vector = JSON.parse(await readFile(new URL('testdata/evaluation-metadata/vectors.json', ROOT), 'utf8'));
+  const snapshot = checkoutSnapshot('shop', 'B');
+  const rum = new RumMock();
+  const spanAttrs: Attributes[] = [];
+  const tracer = new ProxyTracerProvider().getTracer('test');
+  tracer.startSpan = name => {
+    const span = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
+    if (name === 'gfeature.evaluate') span.setAttributes = attrs => { spanAttrs.push(attrs); return span; };
+    return span;
+  };
+  const longValue = 'é'.repeat(257);
+  const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+  const meterProvider = new MeterProvider({ readers: [new PeriodicExportingMetricReader({ exporter })] });
+  const provider = new GFeatureWebProvider({
+    project: 'shop', environment: 'test', initialSnapshot: { ...snapshot, revision: 142, flags: {
+      checkout: { ...snapshot.flags.checkout, metadata: { ...vector.metadata, long: longValue } },
+    } },
+    telemetry: { meterProvider, tracerProvider: { getTracer: () => tracer }, metricMetadataKeys: ['a.b', 'long'] },
+    guanceRum: { client: rum, exposureFlags: { checkout: 'checkout' } },
+  });
+  try {
+    await OpenFeature.setProviderAndWait('metadata', provider, { targetingKey: 'buyer' });
+    const client = OpenFeature.getClient('metadata');
+    assert.equal(client.getStringDetails('checkout', '').flagMetadata['gfeature.flag_version'], 'R4');
+    const expected = { ...vector.additionalEventAttributes, gfeature_meta_long: longValue, gfeature_flag_version: 'R4', gfeature_snapshot_revision: 142 };
+    for (const attrs of [spanAttrs[0]!, rum.evaluations[0]!, rum.actions[0]!.context]) {
+      for (const [key, value] of Object.entries(expected)) assert.equal(attrs[key], value, key);
+      assert.equal(Object.hasOwn(attrs, 'gfeature_revision'), false);
+    }
+    client.getStringValue('missing', '');
+    assert.equal(Object.hasOwn(rum.evaluations[1]!, 'gfeature_flag_version'), false);
+    await meterProvider.forceFlush();
+    const measures = exporter.getMetrics().flatMap(r => r.scopeMetrics.flatMap(s => s.metrics));
+    for (const name of ['gfeature.evaluations', 'gfeature.evaluation.duration']) {
+      const point = measures.find(m => m.descriptor.name === name)?.dataPoints.find(p => p.attributes['gfeature.flag_key'] === 'checkout');
+      assert.equal(point?.attributes.gfeature_flag_version, 'R4');
+      assert.equal(point?.attributes.gfeature_snapshot_revision, 142);
+      assert.equal(point?.attributes.gfeature_meta_a_2eb, false);
+      assert.equal(point?.attributes.gfeature_meta_owner, undefined);
+      assert.equal(point?.attributes.gfeature_meta_long, undefined);
+      assert.equal(point?.attributes.gfeature_snapshot_age_ms, undefined);
+    }
+  } finally {
+    await OpenFeature.clearProviders();
+    await meterProvider.shutdown();
+  }
 });

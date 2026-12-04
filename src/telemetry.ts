@@ -11,6 +11,7 @@ import {
 import type { EvaluationDetails, FlagValue, Hook, HookContext } from '@openfeature/web-sdk';
 import type { ResolvedConfig } from './config.js';
 import type { Resolution } from './types.js';
+import { metadataAttributes, metricMetadataKeys } from './evaluation-metadata.js';
 import { VERSION } from './version.js';
 
 const NAME = 'gfeature-web';
@@ -18,6 +19,7 @@ const NAME = 'gfeature-web';
 export class Telemetry {
   readonly enabled: boolean;
   private readonly base: Attributes;
+  private readonly metricKeys: ReadonlySet<string>;
   private readonly tracer;
   private readonly evaluations;
   private readonly evaluationDuration;
@@ -32,6 +34,7 @@ export class Telemetry {
 
   constructor(config: ResolvedConfig) {
     this.enabled = !config.telemetry.disabled;
+    this.metricKeys = metricMetadataKeys(config.telemetry.metricMetadataKeys);
     this.base = {
       ...(config.applicationId ? { app_id: config.applicationId } : {}),
       'gfeature.project': config.project,
@@ -74,9 +77,11 @@ export class Telemetry {
             'feature_flag.result.variant': result.variant ?? '',
             'error.type': result.errorCode ?? '',
           };
-          this.evaluations.add(1, final);
-          this.evaluationDuration.record(now() - started, final);
-          span.setAttributes(final);
+          const metricAttrs = { ...final, ...metadataAttributes(result.metadata, this.metricKeys) };
+          const eventAttrs = { ...final, ...metadataAttributes(result.metadata) };
+          this.evaluations.add(1, metricAttrs);
+          this.evaluationDuration.record(now() - started, metricAttrs);
+          span.setAttributes(eventAttrs);
           if (result.errorCode) span.setStatus({ code: SpanStatusCode.ERROR, ...(result.errorMessage ? { message: result.errorMessage } : {}) });
         }
         span.end();

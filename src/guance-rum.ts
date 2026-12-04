@@ -3,6 +3,7 @@ import type { EvaluationDetails, FlagValue, Hook, HookContext } from '@openfeatu
 import type { GFeatureWebConfig, ResolvedConfig } from './config.js';
 import { cachedContextKey, contextObject } from './context.js';
 import { canonicalize } from './jcs.js';
+import { metadataAttributes } from './evaluation-metadata.js';
 import { hex } from './encoding.js';
 import { sha256 } from './sha256.js';
 import type { Diagnostics, GFeatureLogger, JsonObject, JsonValue, TrackingEvent } from './types.js';
@@ -12,7 +13,6 @@ const CONTEXT_KEYS = [
   'gfeature_environment',
   'gfeature_mode',
   'gfeature_provider_state',
-  'gfeature_revision',
   'gfeature_snapshot_source',
 ] as const;
 const ALIAS = /^[a-z][a-z0-9_]{0,63}$/;
@@ -371,7 +371,7 @@ export class GuanceRumBridge {
     }
     const send = (source: Diagnostics, assigned: Variants) => {
       this.call('add tracking action', () => this.config.client.addAction(this.config.trackingActionName, {
-        ...commonContext(source), ...this.maskGlobals(), ...assigned,
+        ...commonContext(source), gfeature_snapshot_revision: source.revision, ...this.maskGlobals(), ...assigned,
         gfeature_event_name: event.name,
         gfeature_event_value: event.value,
         ...(Object.keys(selected).length ? { gfeature_attributes: selected } : {}),
@@ -402,17 +402,18 @@ export class GuanceRumBridge {
     try { evaluationContext = contextObject(context.context); }
     catch { /* Invalid contexts still count as evaluation attempts. */ }
     const diagnostics = source(evaluationContext);
+    const metadata = metadataAttributes(details.flagMetadata);
     const resultRevision = details.flagMetadata?.['gfeature.snapshot_revision'];
     const revision = typeof resultRevision === 'number' ? resultRevision : diagnostics.revision;
     this.call('add evaluation action', () => this.config.client.addAction('gfeature_flag_evaluation', {
       ...commonContext(diagnostics), ...this.maskGlobals(),
-      gfeature_revision: revision,
+      ...metadata,
       gfeature_flag_key: context.flagKey,
       gfeature_outcome: details.errorCode ? 'error' : 'success',
       gfeature_variant: details.errorCode ? '' : details.variant ?? '',
     }));
     if (details.errorCode) {
-      this.recordEvaluationError(context, details.errorMessage ?? details.errorCode, diagnostics);
+      this.recordEvaluationError(context, details.errorMessage ?? details.errorCode, diagnostics, metadata);
       return;
     }
     const alias = this.exposureAlias(context.flagKey);
@@ -460,16 +461,22 @@ export class GuanceRumBridge {
     }
     if (exposures.has(id)) return;
 
+    // Exposure rule_id represents a matched rule. A flag author can also supply
+    // that raw metadata key on a default result; keep it without claiming a match.
+    const exposureMetadata = { ...metadata };
+    if (ruleId === undefined && Object.hasOwn(exposureMetadata, 'gfeature_rule_id')) {
+      exposureMetadata.gfeature_meta_gfeature_2erule_5fid = exposureMetadata.gfeature_rule_id!;
+      delete exposureMetadata.gfeature_rule_id;
+    }
     const { fields } = currentAssignment(assignment, evaluationContext);
     const sent = this.call('add exposure action', () => this.config.client.addAction(this.config.exposureActionName, {
       ...commonContext(diagnostics),
       ...this.maskGlobals(), ...variantValues(fields),
-      gfeature_revision: revision,
+      ...exposureMetadata,
       gfeature_flag_key: context.flagKey,
       gfeature_flag_alias: alias,
       gfeature_variant: variant,
       gfeature_reason: reason,
-      ...(ruleId !== undefined ? { gfeature_rule_id: ruleId } : {}),
     }));
     if (sent) {
       if (exposures.size >= MAX_EXPOSURES) {
@@ -480,12 +487,12 @@ export class GuanceRumBridge {
     }
   }
 
-  private recordEvaluationError(context: HookContext, error: unknown, diagnostics: Diagnostics): void {
+  private recordEvaluationError(context: HookContext, error: unknown, diagnostics: Diagnostics, metadata: Record<string, unknown>): void {
     this.clearFlag(context);
     const addError = this.config.client.addError;
     if (!this.config.reportEvaluationErrors || !addError) return;
     this.call('add evaluation error', () => addError.call(this.config.client, asError(error), {
-      ...commonContext(diagnostics),
+      ...commonContext(diagnostics), ...metadata,
       gfeature_flag_key: context.flagKey,
     }));
   }
@@ -532,7 +539,6 @@ function commonContext(diagnostics: Diagnostics): Record<string, unknown> {
     gfeature_environment: diagnostics.environment,
     gfeature_mode: diagnostics.mode,
     gfeature_provider_state: diagnostics.state,
-    gfeature_revision: diagnostics.revision,
     gfeature_snapshot_source: diagnostics.snapshotSource,
   };
 }

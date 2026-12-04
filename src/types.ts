@@ -24,6 +24,8 @@ export interface TrackingEvent {
 }
 
 export interface TelemetryConfig {
+  /** Additional original flag metadata keys to use as metric dimensions. */
+  metricMetadataKeys?: readonly string[];
   disabled?: boolean;
   tracerProvider?: TracerProvider;
   meterProvider?: MeterProvider;

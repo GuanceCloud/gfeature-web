@@ -1,0 +1,19 @@
+{
+  "metadata": {
+    "gfeature.flag_version": "R4",
+    "a.b": false,
+    "a_b": 0,
+    "é": "",
+    "service": "custom-service",
+    "owner": "checkout",
+    "sample": 0.125
+  },
+  "additionalEventAttributes": {
+    "gfeature_meta_a_2eb": false,
+    "gfeature_meta_a_5fb": 0,
+    "gfeature_meta__c3_a9": "",
+    "gfeature_meta_service": "custom-service",
+    "gfeature_meta_owner": "checkout",
+    "gfeature_meta_sample": 0.125
+  }
+}
