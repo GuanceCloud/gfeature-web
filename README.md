@@ -9,7 +9,7 @@ Use this guide to evaluate a published Boolean flag for the current user in your
 In your frontend project, run:
 
 ```sh
-npm install @cloudcare/gfeature-web@0.7.0 @openfeature/web-sdk@1.9.0 @cloudcare/browser-rum@3.3.5
+npm install @cloudcare/gfeature-web@0.8.0 @openfeature/web-sdk@1.9.0 @cloudcare/browser-rum@3.3.5
 ```
 
 ### 2. Configure your application

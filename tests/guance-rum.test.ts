@@ -7,6 +7,7 @@ import test from 'node:test';
 import { ComparisonStrategy, FirstSuccessfulStrategy, InMemoryProvider, MultiProvider, OpenFeature, ProviderEvents } from '@openfeature/web-sdk';
 import {
   GFeatureWebProvider,
+  getStringDecision,
   Mode,
   resolveConfig,
   type GuanceRumClient,
@@ -690,6 +691,29 @@ function shopProvider(rum: RumMock, variant: string, config: Partial<Constructor
   return new GFeatureWebProvider({ project, environment: 'test', initialSnapshot: checkoutSnapshot(project, variant),
     guanceRum: { client: rum, exposureFlags: { checkout: 'checkout' } }, ...config });
 }
+
+test('a before-hook error after failover clears the RUM assignment for the next payment', async () => {
+  const rum = new RumMock();
+  const snapshot = checkoutSnapshot('shop', 'A');
+  const primary = shopProvider(rum, 'A', { initialSnapshot: { ...snapshot, flags: { other: { ...snapshot.flags.checkout, key: 'other' } } } });
+  const backup = shopProvider(rum, 'B');
+  try {
+    await OpenFeature.setProviderAndWait('checkout', new MultiProvider([{ provider: primary }, { provider: backup }],
+      new FirstSuccessfulStrategy()), { targetingKey: 'buyer' });
+    const client = OpenFeature.getClient('checkout');
+    assert.equal(getStringDecision(client, 'checkout', { value: 'fallback' }).variant, 'B');
+    const failed = getStringDecision(client, 'checkout', { value: 'fallback', branch: 'safe' }, {
+      hooks: [{ before() { throw new Error('invalid business context'); } }],
+    });
+    assert.deepEqual([failed.errorCode, failed.branchKey, failed.variant], ['GENERAL', 'safe', undefined]);
+    client.track('paid', { value: 19 });
+    await OpenFeature.clearProviders();
+    assert.deepEqual(rum.evaluations.map(e => [e.gfeature_outcome, e.gfeature_variant]), [['success', 'B'], ['error', '']]);
+    assert.deepEqual(rum.actions.map(a => [a.name, a.context.gfeature_flag_checkout_variant ?? null]),
+      [['gfeature_flag_exposure', 'B'], ['gfeature_tracking', null]]);
+    assert.equal(rum.actions[1]!.context.gfeature_event_name, 'paid');
+  } finally { await OpenFeature.clearProviders(); }
+});
 
 test('RUM counts each final SDK read, including unlisted flags and errors, without exposing targeting data', async () => {
   const rum = new RumMock();

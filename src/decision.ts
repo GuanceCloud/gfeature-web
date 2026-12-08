@@ -29,26 +29,26 @@ export function getBooleanDecision(
   client: Client, flagKey: Parameters<Client['getBooleanDetails']>[0], { value, branch }: DecisionDefault<boolean>,
   options?: FlagEvaluationOptions,
 ): Decision<boolean> {
-  return decision(client.getBooleanDetails(flagKey, value, decisionOptions(options)), value, branch);
+  return decision(client.getBooleanDetails(flagKey, value, decisionOptions(client, options)), value, branch);
 }
 
 export function getStringDecision(
   client: Client, flagKey: Parameters<Client['getStringDetails']>[0], { value, branch }: DecisionDefault<string>,
   options?: FlagEvaluationOptions,
 ): Decision<string> {
-  return decision(client.getStringDetails(flagKey, value, decisionOptions(options)), value, branch);
+  return decision(client.getStringDetails(flagKey, value, decisionOptions(client, options)), value, branch);
 }
 
 export function getNumberDecision(
   client: Client, flagKey: Parameters<Client['getNumberDetails']>[0], { value, branch }: DecisionDefault<number>,
   options?: FlagEvaluationOptions,
 ): Decision<number> {
-  return decision(client.getNumberDetails(flagKey, value, decisionOptions(options)), value, branch);
+  return decision(client.getNumberDetails(flagKey, value, decisionOptions(client, options)), value, branch);
 }
 
 export function getObjectDecision(
   client: Client, flagKey: Parameters<Client['getObjectDetails']>[0], { value, branch }: DecisionDefault<JsonValue>,
   options?: FlagEvaluationOptions,
 ): Decision<JsonValue> {
-  return decision(client.getObjectDetails(flagKey, value, decisionOptions(options)), value, branch);
+  return decision(client.getObjectDetails(flagKey, value, decisionOptions(client, options)), value, branch);
 }

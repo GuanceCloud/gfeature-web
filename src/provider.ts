@@ -24,6 +24,7 @@ import type { ProviderRuntime, RuntimeEvents } from './runtime-contract.js';
 import { message } from './runtime-state.js';
 import { SnapshotRuntime } from './snapshot-runtime.js';
 import { Telemetry, TelemetryHook } from './telemetry.js';
+import { decisionReporters } from './decision-observation.js';
 import {
   Mode,
   type Diagnostics,
@@ -54,6 +55,7 @@ export class GFeatureWebProvider implements Provider {
     this.config = resolveProviderConfig(config);
     this.sourceDiagnostics = rumSource(this.config, context => this.runtime.diagnostics(context));
     this.telemetry = new Telemetry(this.config);
+    if (this.telemetry.enabled) decisionReporters.set(this, this.telemetry);
     this.guanceRum = this.config.guanceRum
       ? new GuanceRumBridge(this.config.guanceRum, this.metadata, domain => this.domains.add(domain), this.sourceDiagnostics, this.config.logger)
       : undefined;
