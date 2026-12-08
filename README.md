@@ -9,7 +9,7 @@ Use this guide to evaluate a published Boolean flag for the current user in your
 In your frontend project, run:
 
 ```sh
-npm install @cloudcare/gfeature-web@0.6.0 @openfeature/web-sdk@1.9.0 @cloudcare/browser-rum@3.3.5
+npm install @cloudcare/gfeature-web@0.7.0 @openfeature/web-sdk@1.9.0 @cloudcare/browser-rum@3.3.5
 ```
 
 ### 2. Configure your application
@@ -307,7 +307,7 @@ the event value and the user's assigned variants.
 
 ## Local snapshot mode
 
-Local snapshot mode is the SDK default. Use it with the bundled mock or a center that explicitly serves browser-safe snapshots. Kodo requires `Mode.RemoteOfrep` in browsers. The Provider verifies RFC 8785 JCS/SHA-256
+Local snapshot mode is the SDK default. Use it with the bundled mock or a center that serves browser-visible snapshots. Kodo deployments with client snapshot support return the registered application’s `client_eval` view. The Provider verifies RFC 8785 JCS/SHA-256
 on every full snapshot download and cache restore. SSE notifications trigger a
 snapshot request, and polling with ETag remains the recovery path. Refresh and reconnect failures use
 exponential backoff with jitter. Returning online or making the page visible
@@ -346,7 +346,7 @@ new context, `setProviderAndWait` waits for its bulk results. A named client
 inheriting the default provider can also use `setContext(domain, context)`
 to load its own results. It continues to follow replacements of the default provider.
 
-For Guance DataWay, use `Mode.RemoteOfrep` and a registered RUM application ID as shown in [Read your first flag](#read-your-first-flag). The optional `project` sets a business name for telemetry. Kodo identifies the workspace from the Client Token.
+For remote evaluation through Guance DataWay, use `Mode.RemoteOfrep` and a registered RUM application ID as shown in [Read your first flag](#read-your-first-flag). The optional `project` sets a business name for telemetry. Kodo identifies the workspace from the Client Token.
 
 A non-empty `targetingKey` is required before remote initialization. Remote
 results are deliberately not persisted because they are user-context-specific.

@@ -677,6 +677,7 @@ test('a remote domain keeps its exposure, conversion and error revision while an
     assert.equal(one.getStringDetails('absent', '').errorCode, 'FLAG_NOT_FOUND');
     assert.equal(OpenFeature.getClient('two').getStringDetails('absent', '').errorCode, 'FLAG_NOT_FOUND');
     assert.deepEqual(rum.errors.map(e => e.context.gfeature_snapshot_revision), [1, 1, 2]);
+    assert.deepEqual(rum.errors.map(e => e.context.gfeature_error_code), ['PARSE_ERROR', 'FLAG_NOT_FOUND', 'FLAG_NOT_FOUND']);
     one.track('paid');
     one.getStringValue('checkout', '');
     assert.deepEqual(rum.actions.map(a => [a.name, a.context.gfeature_snapshot_revision, a.context.gfeature_flag_checkout_variant]),
@@ -707,6 +708,8 @@ test('RUM counts each final SDK read, including unlisted flags and errors, witho
       ['shop', 'test', 'checkout', '', 'error', undefined], ['shop', 'test', 'absent', '', 'error', undefined],
     ]);
     assert.equal(rum.actions.length, 0);
+    assert.deepEqual(rum.evaluations.map(row => row.gfeature_fallback_boolean), [undefined, undefined, false, undefined]);
+    assert.deepEqual(rum.evaluations.map(row => row.gfeature_error_code), [undefined, undefined, 'TYPE_MISMATCH', 'FLAG_NOT_FOUND']);
     assert.equal(JSON.stringify(rum.evaluations).includes('private-buyer'), false);
   } finally { await OpenFeature.clearProviders(); }
 });

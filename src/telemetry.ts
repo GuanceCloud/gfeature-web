@@ -11,13 +11,17 @@ import {
 import type { EvaluationDetails, FlagValue, Hook, HookContext } from '@openfeature/web-sdk';
 import type { ResolvedConfig } from './config.js';
 import type { Resolution } from './types.js';
-import { metadataAttributes, metricMetadataKeys } from './evaluation-metadata.js';
+import { decisionContexts, decisionHints } from './decision-observation.js';
+import { localFallbackVariants, metadataAttributes, metricMetadataKeys } from './evaluation-metadata.js';
 import { VERSION } from './version.js';
 
 const NAME = 'gfeature-web';
 
 export class Telemetry {
   readonly enabled: boolean;
+  // OpenFeature preserves the provider metadata on resolver errors, including
+  // empty metadata. A pre-resolution status failure has a fresh metadata object.
+  private readonly recordedErrors = new WeakSet<object>();
   private readonly base: Attributes;
   private readonly metricKeys: ReadonlySet<string>;
   private readonly tracer;
@@ -58,35 +62,57 @@ export class Telemetry {
     this.tracking = meter.createCounter('gfeature.tracking.events');
   }
 
-  evaluation<T>(flagKey: string, evaluate: () => Resolution<T>): Resolution<T> {
-    if (!this.enabled) return evaluate();
+  evaluation<T>(flagKey: string, defaultValue: T, evaluate: () => Resolution<T>, invocation?: object, startTime?: number): Resolution<T> {
+    if (!this.enabled || (invocation && decisionContexts.has(invocation))) return evaluate();
     const started = now();
     const attributes = { ...this.base, 'gfeature.flag_key': flagKey, 'feature_flag.key': flagKey };
-    const span = this.tracer.startSpan('gfeature.evaluate', { attributes });
+    const span = this.tracer.startSpan('gfeature.evaluate', { attributes, ...(startTime !== undefined && { startTime }) });
     return context.with(trace.setSpan(context.active(), span), () => {
       let result: Resolution<T> | undefined;
       try { result = evaluate(); return result; }
       finally {
-        if (result) {
-          const final = {
-            ...attributes,
-            'gfeature.outcome': result.errorCode ? 'error' : 'success',
-            'gfeature.reason': result.reason,
-            'gfeature.error_code': result.errorCode ?? '',
-            'feature_flag.result.reason': result.reason,
-            'feature_flag.result.variant': result.variant ?? '',
-            'error.type': result.errorCode ?? '',
-          };
-          const metricAttrs = { ...final, ...metadataAttributes(result.metadata, this.metricKeys) };
-          const eventAttrs = { ...final, ...metadataAttributes(result.metadata) };
-          this.evaluations.add(1, metricAttrs);
-          this.evaluationDuration.record(now() - started, metricAttrs);
-          span.setAttributes(eventAttrs);
-          if (result.errorCode) span.setStatus({ code: SpanStatusCode.ERROR, ...(result.errorMessage ? { message: result.errorMessage } : {}) });
-        }
+        result ??= { value: defaultValue, reason: 'ERROR', errorCode: 'GENERAL', metadata: {} };
+        if (result.errorCode === 'PROVIDER_NOT_READY' || result.errorCode === 'PROVIDER_FATAL') this.recordedErrors.add(result.metadata);
+        const fallback = result.value;
+        const fallbackVariant = result?.errorCode ? localFallbackVariants.get(result.metadata) : undefined;
+        const final = {
+          ...(result.errorCode && typeof fallback === 'boolean' ? { 'gfeature.fallback_boolean': fallback } : {}),
+          ...(fallbackVariant !== undefined ? { 'gfeature.fallback_variant': fallbackVariant } : {}),
+          ...attributes,
+          'gfeature.outcome': result.errorCode ? 'error' : 'success',
+          'gfeature.reason': result.reason,
+          'gfeature.error_code': result.errorCode ?? '',
+          'feature_flag.result.reason': result.reason,
+          'feature_flag.result.variant': result.variant ?? '',
+          'error.type': result.errorCode ?? '',
+        };
+        const metricAttrs = { ...final, ...metadataAttributes(result.metadata, this.metricKeys) };
+        const eventAttrs = { ...final, ...metadataAttributes(result.metadata) };
+        this.evaluations.add(1, metricAttrs);
+        this.evaluationDuration.record((startTime === undefined ? now() - started : Math.max(0, Date.now() - startTime)), metricAttrs);
+        span.setAttributes(eventAttrs);
+        if (result.errorCode) span.setStatus({ code: SpanStatusCode.ERROR, ...(result.errorMessage ? { message: result.errorMessage } : {}) });
         span.end();
       }
     });
+  }
+
+  recordDecision(context: HookContext, details: EvaluationDetails<FlagValue>, started: number): void {
+    this.evaluation(context.flagKey, context.defaultValue, () => ({
+      value: details.value, reason: details.errorCode ? 'ERROR' : details.reason ?? 'UNKNOWN',
+      metadata: details.flagMetadata,
+      ...(details.errorCode ? { errorCode: details.errorCode } : details.variant !== undefined && { variant: details.variant }),
+      ...(details.errorMessage !== undefined && { errorMessage: details.errorMessage }),
+    }), undefined, started);
+  }
+
+  recordShortCircuit(context: HookContext, details: EvaluationDetails<FlagValue>): void {
+    const code = details.errorCode;
+    if ((code === 'PROVIDER_NOT_READY' || code === 'PROVIDER_FATAL') && !this.recordedErrors.has(details.flagMetadata)) {
+      this.evaluation(context.flagKey, context.defaultValue, () => ({
+        value: details.value, reason: 'ERROR', errorCode: code, metadata: {},
+      }));
+    }
   }
 
   async operation<T>(name: string, operation: () => Promise<T>): Promise<T> {
@@ -135,11 +161,31 @@ export class Telemetry {
 }
 
 export class TelemetryHook implements Hook {
+  private readonly resolved = new WeakSet<HookContext>();
   constructor(private readonly telemetry: Telemetry) {}
-  before(context: HookContext): void { this.telemetry.recordHook('before', context.flagKey); }
-  after(context: HookContext, _details: EvaluationDetails<FlagValue>): void { this.telemetry.recordHook('after', context.flagKey); }
+  before(context: HookContext, hints?: object): void {
+    this.telemetry.recordHook('before', context.flagKey);
+    const read = hints && decisionHints.get(hints);
+    if (read) {
+      decisionContexts.add(context.context);
+      read.first ??= this.telemetry;
+    }
+  }
+  after(context: HookContext, _details: EvaluationDetails<FlagValue>): void {
+    this.resolved.add(context);
+    this.telemetry.recordHook('after', context.flagKey);
+  }
   error(context: HookContext, error: unknown): void { this.telemetry.recordHook('error', context.flagKey, error); }
-  finally(context: HookContext): void { this.telemetry.recordHook('finally', context.flagKey); }
+  finally(context: HookContext, details: EvaluationDetails<FlagValue>, hints?: object): void {
+    this.telemetry.recordHook('finally', context.flagKey);
+    const read = hints && decisionHints.get(hints);
+    if (read) {
+      read.first ??= this.telemetry;
+      read.candidates.set(details.flagMetadata, this.telemetry);
+      return;
+    }
+    if (!this.resolved.has(context)) return this.telemetry.recordShortCircuit(context, details);
+  }
 }
 
 function now(): number { return globalThis.performance?.now() ?? Date.now(); }

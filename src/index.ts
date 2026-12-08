@@ -26,3 +26,4 @@ export {
   type TrustedKey,
 } from './types.js';
 export { EVALUATOR_VERSION, SNAPSHOT_SCHEMA_VERSION, VERSION } from './version.js';
+export { getBooleanDecision, getStringDecision, getNumberDecision, getObjectDecision, type Decision, type DecisionDefault } from './decision.js';

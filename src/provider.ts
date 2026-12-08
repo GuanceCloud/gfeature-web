@@ -245,16 +245,23 @@ export class GFeatureWebProvider implements Provider {
   }
 
   private resolveTyped<T extends JsonValue>(flagKey: string, defaultValue: T, context: EvaluationContext, type: string): ResolutionDetails<T> {
-    const resolved = details(this.telemetry.evaluation(flagKey, () => {
+    const resolved = details(this.telemetry.evaluation(flagKey, defaultValue, () => {
       let normalized: JsonObject;
       try { normalized = contextObject(context); }
-      catch (error) { return errorResolution(defaultValue, 'INVALID_CONTEXT', message(error)); }
+      catch (error) {
+        const failure = errorResolution(defaultValue, 'INVALID_CONTEXT', message(error));
+        if (this.runtime instanceof SnapshotRuntime) this.runtime.evaluate(flagKey, defaultValue, {}, failure);
+        return failure;
+      }
       const result = this.runtime.evaluate(flagKey, defaultValue, normalized);
       if (!result.errorCode && !matchesRuntimeType(result.value, type)) {
-        return errorResolution(defaultValue, 'TYPE_MISMATCH', `resolved value is not ${type}`);
+        const failure = errorResolution(defaultValue, 'TYPE_MISMATCH', `resolved value is not ${type}`);
+        const version = result.metadata['gfeature.flag_version'];
+        if (typeof version === 'string') failure.metadata['gfeature.flag_version'] = version;
+        return failure;
       }
       return result;
-    }));
+    }, context));
     if (!this.guanceRum && resolved.flagMetadata) resolutionSource.set(resolved.flagMetadata, this.sourceDiagnostics);
     return resolved;
   }

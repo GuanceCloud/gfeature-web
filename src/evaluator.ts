@@ -158,7 +158,7 @@ function conditionMatches(condition: JsonObject, context: JsonObject): boolean {
   return false;
 }
 
-function valuesEqual(left: JsonValue | undefined, right: JsonValue | undefined, depth = 0): boolean {
+export function valuesEqual(left: JsonValue | undefined, right: JsonValue | undefined, depth = 0): boolean {
   if (depth > 128) return false;
   if (typeof left === 'number' && typeof right === 'number') return left === right;
   if (left === right) return true;

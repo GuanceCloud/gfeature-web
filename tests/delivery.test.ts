@@ -17,16 +17,29 @@ test('Backend checksum is required for network and browser cache delivery', asyn
   const cache = new BrowserStorageCache(new MemoryStorage(), 'ws1', 'prod');
   let reply = payload;
   let status = 200;
+  const documentTag = '"snapshot-5-server_snapshot"';
+  let responseTag = 'W/' + documentTag;
   const config = {
     endpoint: 'https://flags.example.test', project: 'ws1', environment: 'prod', cache,
     disableSse: true, refreshIntervalMs: 3_600_000, retryInitialMs: 3_600_000, retryMaxMs: 3_600_000,
     maxStaleMs: 3650 * 24 * 60 * 60 * 1_000, telemetry: { disabled: true }, logger,
-    transport: { fetch: async () => new Response(reply, { status }) },
+    transport: { fetch: async (_url: string, init: RequestInit) => {
+      if (status === 304) assert.equal(new Headers(init.headers).get('if-none-match'), documentTag);
+      return new Response(status === 304 ? null : reply, { status, headers: { ETag: responseTag } });
+    } },
   };
   const live = new GFeatureWebProvider(config);
   try {
     await live.initialize({});
     assert.equal(live.resolveStringEvaluation('layout', 'fallback', {}, logger).value, '紧凑');
+
+    status = 304;
+    await live.refresh();
+    responseTag = 'W/"snapshot-5-client_eval"';
+    await assert.rejects(live.refresh(), /ETag|matching conditional request/);
+    status = 200;
+    await assert.rejects(live.refresh(), /ETag/);
+    responseTag = 'W/' + documentTag;
 
     const { integrity, ...bare } = JSON.parse(payload) as JsonObject;
     const metadata = integrity as JsonObject;

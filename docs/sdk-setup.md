@@ -22,7 +22,7 @@ export FLAG_KEY='<FLAG_KEY>'
 export TARGETING_KEY='<YOUR_TARGETING_KEY>'
 ```
 
-Each server SDK README runs the read against the same flag with `GFEATURE_MODE=local_snapshot` or `GFEATURE_MODE=remote_ofrep`. Web uses remote OFREP with DataWay. Set the browser's OpenFeature context before registering the provider.
+Each server SDK README runs the read against the same flag with `GFEATURE_MODE=local_snapshot` or `GFEATURE_MODE=remote_ofrep`. Node.js uses native `fetch` and sends `X-GFeature-SDK: node` on DataWay runtime requests. Deploy Kodo support for this marker before upgrading Node.js. Web supplies its registered application ID and can use local snapshots or remote OFREP on Kodo deployments serving the client view. Set the browser's OpenFeature context before registering the provider.
 
 Kodo derives the workspace from the Client Token. The optional `GFEATURE_PROJECT` (Web: `project`) adds a business name to telemetry. For a direct-center connection, use the project in that center's snapshot.
 
@@ -179,6 +179,29 @@ For Web evaluation counts, exposures and payments, initialize Guance RUM. Browse
 Use RUM Actions for browser flag reads, exposures and business events. Use
 the configured server metrics writer for server-side counts. Applications that export OpenTelemetry
 traces can also inspect individual evaluations in APM.
+
+### Failed evaluations
+
+Failed evaluations count once and retain the error outcome. The caller receives the default value supplied to its OpenFeature call. For a boolean default, its value appears in DQL as `gfeature_fallback_boolean`, including `false`. When the snapshot for this evaluation has exactly one variant matching the fallback value and type, the SDK also reports its key as `gfeature_fallback_variant`. Arbitrary string and object defaults are omitted from telemetry.
+
+For OFREP, the request carries the evaluation context. The caller records the fallback locally. When a matching flag response supplies a release such as `R5`, a dashboard can match the boolean against that release's published variants. Keep an unmatched boolean in its own bucket and group errors without either field as unknown. Existing data can lack both fields.
+
+### Business branches
+
+Use a decision when the application switches on variant names. The SDK performs one OpenFeature client read. On success, `branchKey` is the selected variant and `branchSource` is `evaluation`. Successful reads without a variant have no branch. On failure, `value` is the supplied default, `variant` is absent, and the error code and message remain available.
+
+On failure a nonempty caller branch takes precedence (`caller`). Without one, local mode can return a unique match for the default in the snapshot used for this read (`snapshot`). Multiple matches, hidden flags and remote failures leave the branch absent (`none`). A caller branch can name an application route even when the service is offline. It is never sent to OFREP. Use the original variant and a successful status for exposure and payment attribution.
+
+| SDK | Example Boolean decision |
+| --- | --- |
+| Go | `d, err := gfeature.BooleanDecision(ctx, client, key, gfeature.DecisionDefault[bool]{Value: false, Branch: "control"}, user)` |
+| Java | `var d = Decision.getBooleanDecision(client, key, new Decision.Default<>(false, "control"), user);` |
+| Node.js | `const d = await getBooleanDecision(client, key, { value: false, branch: "control" }, user);` |
+| Python | `d = get_boolean_decision(client, key, False, user, branch="control")` |
+| PHP | `$d = Decision::getBooleanDecision($client, $key, false, $user, branch: 'control');` |
+| Web | `const d = getBooleanDecision(client, key, { value: false, branch: "control" });` |
+
+The same API covers strings, numbers and structured values. Omit the branch to use snapshot matching alone. In Go, check `err` and then read `d.BranchKey` for the fallback path. In Web, set the evaluation context on the client domain before reading. Existing OpenFeature value and details APIs retain their behavior.
 
 ### Evaluation metadata
 

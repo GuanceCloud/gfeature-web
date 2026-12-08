@@ -3,7 +3,7 @@ import type { EvaluationDetails, FlagValue, Hook, HookContext } from '@openfeatu
 import type { GFeatureWebConfig, ResolvedConfig } from './config.js';
 import { cachedContextKey, contextObject } from './context.js';
 import { canonicalize } from './jcs.js';
-import { metadataAttributes } from './evaluation-metadata.js';
+import { localFallbackVariants, metadataAttributes } from './evaluation-metadata.js';
 import { hex } from './encoding.js';
 import { sha256 } from './sha256.js';
 import type { Diagnostics, GFeatureLogger, JsonObject, JsonValue, TrackingEvent } from './types.js';
@@ -403,6 +403,12 @@ export class GuanceRumBridge {
     catch { /* Invalid contexts still count as evaluation attempts. */ }
     const diagnostics = source(evaluationContext);
     const metadata = metadataAttributes(details.flagMetadata);
+    if (details.errorCode) {
+      metadata.gfeature_error_code = details.errorCode;
+      if (typeof details.value === 'boolean') metadata.gfeature_fallback_boolean = details.value;
+      const fallback = localFallbackVariants.get(details.flagMetadata);
+      if (typeof fallback === 'string') metadata.gfeature_fallback_variant = fallback;
+    }
     const resultRevision = details.flagMetadata?.['gfeature.snapshot_revision'];
     const revision = typeof resultRevision === 'number' ? resultRevision : diagnostics.revision;
     this.call('add evaluation action', () => this.config.client.addAction('gfeature_flag_evaluation', {

@@ -1,4 +1,5 @@
-import { evaluate } from './evaluator.js';
+import { localFallbackVariants } from './evaluation-metadata.js';
+import { evaluate, valuesEqual } from './evaluator.js';
 import { verifyDeliveredIntegrity, verifyIntegrity } from './integrity.js';
 import { clone, normalizeSnapshot, validateJsonValue } from './schema.js';
 import { validateSnapshotShape } from './snapshot-shape.js';
@@ -43,6 +44,17 @@ export class Snapshot {
 
   evaluate<T extends JsonValue>(flagKey: string, defaultValue: T, context: JsonObject = {}, now?: Date): Resolution<T> {
     return evaluate(this.normalized, flagKey, defaultValue, context, now);
+  }
+
+  /** @internal */
+  annotateFallback<T extends JsonValue>(flagKey: string, result: Resolution<T>): void {
+    const flags = this.normalized.flags as Record<string, JsonObject>;
+    const flag = Object.hasOwn(flags, flagKey) ? flags[flagKey] : undefined;
+    if (!flag || !result.errorCode) return;
+    const version = (flag.metadata as JsonObject | undefined)?.['gfeature.flag_version'];
+    if (typeof version === 'string') result.metadata['gfeature.flag_version'] = version;
+    const matches = Object.entries(flag.variants as JsonObject).filter(([, value]) => valuesEqual(value, result.value));
+    if (matches.length === 1) localFallbackVariants.set(result.metadata, matches[0]![0]);
   }
 
   toJson(): string { return JSON.stringify(this.document); }

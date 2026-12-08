@@ -79,7 +79,9 @@ export function remoteResolution<T extends JsonValue>(flag: RemoteFlag | undefin
     };
   }
   if (flag.value === undefined && (flag.variant !== undefined || !['', 'DEFAULT', 'UNKNOWN'].includes(flag.reason))) {
-    return { value: defaultValue, reason: 'ERROR', errorCode: 'PARSE_ERROR', errorMessage: 'remote evaluation selected a result without a value', metadata: {} };
+    const version = flag.metadata['gfeature.flag_version'];
+    return { value: defaultValue, reason: 'ERROR', errorCode: 'PARSE_ERROR', errorMessage: 'remote evaluation selected a result without a value',
+      metadata: typeof version === 'string' ? { 'gfeature.flag_version': version } : {} };
   }
   return {
     value: flag.value === undefined ? defaultValue : JSON.parse(JSON.stringify(flag.value)) as T,

@@ -245,6 +245,7 @@ test('remote mode bulk-loads each static context and keeps evaluation synchronou
     const codeDefault = client.getStringDetails('code-default', 'fallback');
     assert.equal(codeDefault.value, 'fallback');
     const missing = client.getStringDetails('missing-value', 'fallback');
+    assert.equal(missing.flagMetadata?.['gfeature.flag_version'], 'R5');
     assert.deepEqual([missing.value, missing.variant, missing.errorCode], ['fallback', undefined, 'PARSE_ERROR']);
     assert.equal(codeDefault.reason, 'DEFAULT');
     assert.equal(codeDefault.errorCode, undefined);
@@ -473,7 +474,7 @@ class RemoteTransport implements HttpTransport {
       flags: [
         { key: 'welcome', value: `hello-${key}`, variant: key, reason: 'TARGETING_MATCH', metadata: { audience: key } },
         { key: 'code-default', reason: 'DEFAULT' },
-        { key: 'missing-value', reason: 'SPLIT', variant: 'B' },
+        { key: 'missing-value', reason: 'SPLIT', variant: 'B', metadata: { 'gfeature.flag_version': 'R5' } },
       ],
       metadata: { ...(this.revision === undefined ? {} : { revision: this.revision }), etag: 'snapshot-7' },
     }, 200, { etag: 'snapshot-7' });

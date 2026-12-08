@@ -29,3 +29,8 @@ export function metadataAttributes(metadata?: Readonly<Record<string, unknown>>,
   }
   return attributes;
 }
+
+
+// OpenFeature passes the provider metadata object to final hooks. Keep attribution
+// local so an OFREP response or another provider cannot supply a fallback key.
+export const localFallbackVariants = new WeakMap<object, string>();
