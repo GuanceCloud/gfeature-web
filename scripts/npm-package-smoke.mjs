@@ -45,6 +45,30 @@ try {
   execFileSync('npm', ['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=false'], {
     cwd: consumer, stdio: 'inherit',
   });
+  // Compile against the tarball declarations, including the synchronous Web
+  // and asynchronous Node Decision signatures consumed by applications.
+  const web = metadata.name === '@cloudcare/gfeature-web';
+  await writeFile(join(consumer, 'api.mts'), `
+    import { GFeatureProvider, getBooleanDecision, getStringDecision, getNumberDecision,
+      getObjectDecision, type Decision, type Diagnostics } from ${JSON.stringify(metadata.name)};
+    import type { Client, Provider } from '@openfeature/${web ? 'web' : 'server'}-sdk';
+    const provider = new GFeatureProvider({
+      endpoint: 'https://flags.test', environment: 'test', clientToken: 'token',
+      ${web ? "applicationId: 'app'," : ''}
+    });
+    const registered: Provider = provider;
+    const diagnostics: Diagnostics = provider.diagnostics();
+    declare const client: Client;
+    type Read<T extends boolean | string | number> = ${web ? 'Decision<T>' : 'Promise<Decision<T>>'};
+    const flag: Read<boolean> = getBooleanDecision(client, 'enabled', { value: false, branch: 'off' });
+    const layout: Read<string> = getStringDecision(client, 'layout', { value: 'default' });
+    const limit: Read<number> = getNumberDecision(client, 'limit', { value: 1 });
+    getObjectDecision(client, 'options', { value: {} });
+    const source: 'evaluation' | 'caller' | 'snapshot' | 'none' = (await flag).branchSource;
+  `);
+  execFileSync(process.execPath, [join(packageDir, 'node_modules/typescript/bin/tsc'),
+    '--noEmit', '--strict', '--skipLibCheck', '--module', 'NodeNext', '--target', 'ES2022', 'api.mts'],
+    { cwd: consumer, stdio: 'inherit' });
   execFileSync(process.execPath, ['smoke.mjs'], { cwd: consumer, stdio: 'inherit' });
   process.stdout.write(`${metadata.name} installed tarball smoke passed\n`);
 } finally {

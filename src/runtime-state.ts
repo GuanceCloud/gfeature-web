@@ -88,11 +88,11 @@ export class RuntimeState {
 
   recordSseEvent(): void { this.lastSseEventAt = new Date(); }
 
-  diagnostics(revision: number, etag: string): Diagnostics {
+  diagnostics(revision: number, etag: string, unavailable = false): Diagnostics {
     let state = ProviderState.NotReady;
     if (this.stopping) state = ProviderState.Stopping;
     else if (this.initialized && this.stale) state = ProviderState.Stale;
-    else if (this.initialized) state = ProviderState.Ready;
+    else if (this.initialized && !unavailable) state = ProviderState.Ready;
     return {
       state,
       mode: this.config.mode,

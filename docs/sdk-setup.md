@@ -3,6 +3,18 @@
 Run the examples from the SDK source that accompanies this guide. If you install
 a published package, use the README distributed with that package.
 
+## Upgrade from 0.8.0 to 1.0.0
+
+1. Keep the previous application build and dependency lock for rollback. Upgrade the SDK using its README. Keep the endpoint, environment, credential scope, cache location and revision guard unchanged. The snapshot, evaluator and integrity versions stay at 1.
+2. Continue using checksum-only snapshots. Omit the deprecated trust bundle, signature requirement and key rotation calls. Leave `GFEATURE_REQUIRE_SIGNED_SNAPSHOTS` unset. A signed document or enabled signature verification is rejected.
+3. Compare a known flag and a missing flag in both local and remote mode on a small deployment. Check the default, branch, error code, exposure and payment attribution. In Node.js, compare final outcomes with Decision helpers. Ordinary MultiProvider reads can record multiple attempts.
+4. In Web, switch users and replace one shared domain while reading from another. For Web and PHP, verify that an empty view recovers to Ready after an outage. Watch fallback rates, refresh errors and cache age before widening the rollout.
+
+To roll back the SDK, redeploy the previous application and lockfile. Preserve
+cache and revision checkpoints. If flag configuration must also be reverted,
+publish the previous configuration as a new, higher revision. An older snapshot
+can be rejected by the revision guard.
+
 ## Connect through Guance DataWay
 
 Replace each placeholder, including the angle brackets, with your own value. For a server application, supply your site's DataWay base URL, a Client Token

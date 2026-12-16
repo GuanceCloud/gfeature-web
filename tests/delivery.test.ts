@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { withChecksum } from './checksum.js';
-import { ProviderEvents, type EventDetails, type Logger } from '@openfeature/web-sdk';
+import { OpenFeature, ProviderEvents, type EventDetails, type Logger } from '@openfeature/web-sdk';
 import { BrowserStorageCache, GFeatureWebProvider, Mode, SnapshotSource } from '../src/index.js';
 import type { ProviderRuntime } from '../src/runtime-contract.js';
 import { consumeSse } from '../src/sse.js';
@@ -222,6 +222,77 @@ test('denied and empty snapshot responses invalidate browser storage, but transi
   } finally {
     await Promise.all([provider.onClose(), restarted.onClose()]);
   }
+});
+
+for (const [initialEmpty, status, recoverEmpty] of [
+  [true, 503, true], [true, 503, false], [false, 403, false], [false, 403, true],
+] as const) {
+  test(`recovery from ${status} emits Ready once (empty: ${initialEmpty} -> ${recoverEmpty})`, async () => {
+    const emptyRevision = initialEmpty ? 2 : 6;
+    const empty = () => json({ errorCode: 'VIEW_EMPTY', metadata: { revision: emptyRevision } }, 404);
+    const full = () => json(snapshot(5, true));
+    let reply = initialEmpty ? empty : full;
+    const provider = new GFeatureWebProvider({
+      project: 'demo', environment: 'web', endpoint: 'https://flags.example.test',
+      disableSse: true, refreshIntervalMs: 3_600_000, logger, transport: { fetch: async () => reply() },
+    });
+    try {
+      await OpenFeature.setProviderAndWait(provider);
+      const client = OpenFeature.getClient();
+      const events: string[] = [];
+      for (const event of [ProviderEvents.Error, ProviderEvents.Ready]) {
+        provider.events.addHandler(event, () => { events.push(event); });
+      }
+      reply = () => json({}, status);
+      await assert.rejects(provider.refresh(), new RegExp(String(status)));
+      assert.equal(client.providerStatus, 'ERROR');
+      assert.equal(provider.diagnostics().state, 'NOT_READY');
+      if (status === 403) assert.equal(client.getBooleanDetails('feature', false).errorCode, 'PROVIDER_NOT_READY');
+      reply = recoverEmpty ? empty : full;
+      await provider.refresh();
+      await provider.refresh();
+      assert.deepEqual(events, [ProviderEvents.Error, ProviderEvents.Ready]);
+      assert.equal(client.providerStatus, 'READY');
+      assert.equal(provider.diagnostics().state, 'READY');
+      assert.equal(provider.diagnostics().revision, recoverEmpty ? emptyRevision : 5);
+      assert.equal(client.getBooleanValue('feature', false), !recoverEmpty);
+    } finally { await OpenFeature.clearProviders(); }
+  });
+}
+
+test('leaving an empty view announces added flags once and older empty responses keep the latest snapshot', async () => {
+  const empty = (revision: number) => json({ errorCode: 'VIEW_EMPTY', metadata: { revision } }, 404);
+  let reply = () => empty(2);
+  const cache = new BrowserStorageCache(new MemoryStorage(), 'demo', 'web');
+  const provider = new GFeatureWebProvider({
+    project: 'demo', environment: 'web', endpoint: 'https://flags.example.test', cache,
+    disableSse: true, refreshIntervalMs: 3_600_000, logger,
+    transport: { fetch: async () => reply() },
+  });
+  const changes: EventDetails[] = [];
+  provider.events.addHandler(ProviderEvents.ConfigurationChanged, event => { if (event) changes.push(event); });
+  try {
+    await provider.initialize({});
+    await provider.refresh();
+    assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).errorCode, 'FLAG_NOT_FOUND');
+    reply = () => json(snapshot(4, true));
+    await provider.refresh();
+    await provider.refresh();
+    assert.deepEqual(changes.map(e => [e.flagsChanged, e.metadata?.revision]), [[['feature'], 4]]);
+    for (const revision of [1, 3, 4]) {
+      reply = () => empty(revision);
+      await assert.rejects(provider.refresh(), /VIEW_EMPTY/);
+      assert.equal(provider.diagnostics().revision, 4);
+      assert.equal(provider.resolveBooleanEvaluation('feature', false, {}, logger).value, true);
+    }
+    reply = () => json(snapshot(3, false));
+    await assert.rejects(provider.refresh(), /regressed/);
+    assert.equal(changes.length, 1);
+    reply = () => empty(5);
+    await provider.refresh();
+    assert.equal(provider.diagnostics().revision, 5);
+    assert.deepEqual(changes.map(e => e.flagsChanged), [['feature'], ['feature']]);
+  } finally { await provider.onClose(); }
 });
 
 test('browser evaluation observes another provider invalidating its cache', async () => {

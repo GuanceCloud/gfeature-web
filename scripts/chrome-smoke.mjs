@@ -9,7 +9,24 @@ const chrome = await findChrome();
 const profile = await mkdtemp(resolve(tmpdir(), 'gfeature-chrome-'));
 const server = createServer(async (request, response) => {
   try {
-    const pathname = decodeURIComponent(new URL(request.url ?? '/', 'http://localhost').pathname);
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    const pathname = decodeURIComponent(url.pathname);
+    if (pathname.startsWith('/v1/gfeature/')) {
+      response.setHeader('Content-Type', 'application/json');
+      if (request.headers['x-token'] !== 'smoke-token' || request.headers['x-application-id'] !== 'smoke-app'
+          || url.searchParams.get('environment') !== 'local' || url.searchParams.get('to_headless') !== 'true') {
+        return response.writeHead(400).end('{}');
+      }
+      if (pathname === '/v1/gfeature/healthz' && request.method === 'GET') return response.end('{}');
+      if (pathname !== '/v1/gfeature/ofrep/v1/evaluate/flags' || request.method !== 'POST') {
+        return response.writeHead(404).end('{}');
+      }
+      let payload = '';
+      for await (const chunk of request) payload += chunk;
+      const variant = JSON.parse(payload).context.targetingKey;
+      return response.end(JSON.stringify({ metadata: { revision: 2 },
+        flags: [{ key: 'greeting', value: variant === 'remote-a', variant, reason: 'TARGETING_MATCH' }] }));
+    }
     const relative = pathname === '/' ? 'browser-smoke/index.html' : pathname.slice(1);
     const file = resolve(root, relative);
     if (!file.startsWith(`${root}${sep}`)) throw new Error('invalid path');
@@ -26,7 +43,7 @@ try {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('smoke server did not bind');
   const html = await runChrome(chrome, profile, `http://127.0.0.1:${address.port}/`);
-  if (!html.includes('data-status="pass"') || !html.includes('PASS revision=1 rum=8')) {
+  if (!html.includes('data-status="pass"') || !html.includes('PASS revision=1 remote=2 rum=14')) {
     throw new Error(`browser smoke failed:\n${html.slice(-2000)}`);
   }
   console.log('Chrome smoke passed');

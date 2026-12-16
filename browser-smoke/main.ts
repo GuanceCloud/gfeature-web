@@ -1,23 +1,25 @@
 import { OpenFeature } from '@openfeature/web-sdk';
-import { GFeatureWebProvider } from '@cloudcare/gfeature-web';
+import { GFeatureWebProvider, Mode, type GuanceRumConfig } from '@cloudcare/gfeature-web';
 
 const result = document.querySelector<HTMLOutputElement>('#result')!;
 const rumContext = new Map<string, unknown>();
 const rumActions: Array<{ name: string; context?: Record<string, unknown> }> = [];
+
+const guanceRum: GuanceRumConfig = {
+  client: {
+    setGlobalContextProperty: (key, value) => { rumContext.set(key, value); },
+    removeGlobalContextProperty: (key) => { rumContext.delete(key); },
+    addAction: (name, context) => { rumActions.push({ name, context }); },
+  },
+  exposureFlags: { greeting: 'greeting' },
+};
 
 try {
   const provider = new GFeatureWebProvider({
     project: 'browser-smoke',
     environment: 'local',
     telemetry: { disabled: true },
-    guanceRum: {
-      client: {
-        setGlobalContextProperty: (key, value) => { rumContext.set(key, value); },
-        removeGlobalContextProperty: (key) => { rumContext.delete(key); },
-        addAction: (name, context) => { rumActions.push({ name, context }); },
-      },
-      exposureFlags: { greeting: 'greeting' },
-    },
+    guanceRum,
     initialSnapshot: {
       schemaVersion: 1,
       evaluatorVersion: 1,
@@ -68,9 +70,31 @@ try {
     }
   }
   const revision = provider.diagnostics().revision;
-  await OpenFeature.close();
+  // Replace the local provider in the running application, retaining both
+  // the client and RUM instance. Exercise browser fetch against the loopback fixture.
+  const remote = new GFeatureWebProvider({
+    environment: 'local', endpoint: location.origin, mode: Mode.RemoteOfrep,
+    clientToken: 'smoke-token', applicationId: 'smoke-app', disableSse: true,
+    telemetry: { disabled: true }, guanceRum,
+  });
+  await OpenFeature.setProviderAndWait(remote, { targetingKey: 'remote-a' });
+  for (const variant of ['remote-a', 'remote-b']) {
+    if (variant === 'remote-b') await OpenFeature.setContext({ targetingKey: variant });
+    const start = rumActions.length;
+    const details = client.getBooleanDetails('greeting', false);
+    client.track('paid');
+    const [evaluation, exposure, payment] = rumActions.slice(start);
+    if (details.variant !== variant || details.value !== (variant === 'remote-a')
+        || evaluation?.name !== 'gfeature_flag_evaluation' || evaluation.context?.gfeature_snapshot_revision !== 2
+        || exposure?.name !== 'gfeature_flag_exposure' || exposure.context?.gfeature_variant !== variant
+        || payment?.name !== 'gfeature_tracking' || payment.context?.gfeature_flag_greeting_variant !== variant) {
+      throw new Error(`remote evaluation or attribution failed for ${variant}`);
+    }
+  }
+  const remoteRevision = remote.diagnostics().revision;
+  await OpenFeature.clearProviders();
   document.documentElement.dataset.status = 'pass';
-  result.value = `PASS revision=${revision} rum=${rumActions.length}`;
+  result.value = `PASS revision=${revision} remote=${remoteRevision} rum=${rumActions.length}`;
 } catch (error) {
   document.documentElement.dataset.status = 'fail';
   result.value = `FAIL ${error instanceof Error ? error.message : String(error)}`;

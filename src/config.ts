@@ -40,7 +40,9 @@ export interface GFeatureWebConfig {
   initialSnapshot?: JsonObject;
   disableSse?: boolean;
   disableRemoteHealthCheck?: boolean;
+  /** @deprecated Leave empty. SDK 1.x rejects signing keys. */
   trustedSigningKeys?: Record<string, TrustedKey>;
+  /** @deprecated Leave false. SDK 1.x accepts checksum-only delivery. */
   requireSignedSnapshots?: boolean;
   snapshotRevisionGuard?: SnapshotRevisionGuard;
   guanceRum?: GuanceRumConfig;

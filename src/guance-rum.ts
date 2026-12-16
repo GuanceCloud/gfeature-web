@@ -1,6 +1,7 @@
 import { MultiProvider, OpenFeature, type Client } from '@openfeature/web-sdk';
 import type { EvaluationDetails, FlagValue, Hook, HookContext } from '@openfeature/web-sdk';
 import type { GFeatureWebConfig, ResolvedConfig } from './config.js';
+import { assignmentOwner } from './bindings.js';
 import { cachedContextKey, contextObject } from './context.js';
 import { canonicalize } from './jcs.js';
 import { localFallbackVariants, metadataAttributes } from './evaluation-metadata.js';
@@ -214,18 +215,23 @@ export function trackCandidate(context: object, candidate: TrackCandidate): Prom
 // domain for the duration of the synchronous OpenFeature dispatch, including clients
 // created before the provider was registered and clients using the default provider.
 let trackingDomain: string | undefined;
-let observingTrack = false;
+let trackingObservers = 0;
+let restoreTrack: (() => void) | undefined;
 function observeTrackingDomain(): void {
-  if (observingTrack) return;
+  if (trackingObservers > 0) { trackingObservers++; return; }
   const prototype: Client = Object.getPrototypeOf(OpenFeature.getClient());
   const track = prototype.track;
-  prototype.track = function (name, details) {
+  const observed: Client['track'] = function (this: Client, name, details) {
     const previous = trackingDomain;
     trackingDomain = this.metadata.domain;
     try { return track.call(this, name, details); }
     finally { trackingDomain = previous; }
   };
-  observingTrack = true;
+  prototype.track = observed;
+  trackingObservers++;
+  restoreTrack = () => {
+    if (prototype.track === observed) prototype.track = track;
+  };
 }
 
 const rumStates = new WeakMap<GuanceRumClient, RumState>();
@@ -237,12 +243,6 @@ const resolutionOwners = new WeakMap<object, GuanceRumBridge>();
 
 function assignmentKey(contextId: string, domain: string | undefined): string {
   return `${contextId}:${domain ?? ''}`;
-}
-
-// A provider can leave a domain and later return with the same metadata.
-function assignmentOwner(domain: string | undefined, metadata: object): object {
-  const binding = OpenFeature['getProviderForClient'](domain);
-  return binding.metadata === metadata ? binding : metadata;
 }
 
 function subjectKey(targetingKey: unknown): string {
@@ -302,6 +302,7 @@ export class GuanceRumBridge {
   private readonly owner = Symbol();
   private readonly variantsByContext = new Map<string, WeakMap<object, Assignment>>();
   private readonly shared: RumState;
+  private closed = false;
   private revision = -1;
 
   constructor(
@@ -327,6 +328,7 @@ export class GuanceRumBridge {
   }
 
   syncContext(): void {
+    if (this.closed) return;
     const diagnostics = this.diagnostics();
     this.rollRevision(diagnostics.revision);
     const context = commonContext(diagnostics);
@@ -382,6 +384,12 @@ export class GuanceRumBridge {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    if (--trackingObservers === 0) {
+      restoreTrack?.();
+      restoreTrack = undefined;
+    }
     this.variantsByContext.clear();
     for (const key of this.shared.globals.keys()) this.clearGlobal(key);
     const contexts = this.shared.contexts;

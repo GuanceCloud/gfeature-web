@@ -25,6 +25,9 @@ export class SnapshotRuntime implements ProviderRuntime {
   private snapshot: Snapshot | undefined;
   private emptyRevision = 0;
   private empty = false;
+  // Without a usable snapshot a failed refresh emits Error, not Stale. Keep
+  // this transition separate from lastError, which SSE can overwrite.
+  private refreshError = false;
   private cacheEpoch: string | undefined;
   private generation = 0;
   private workers: DeliveryWorkers | undefined;
@@ -126,7 +129,9 @@ export class SnapshotRuntime implements ProviderRuntime {
   readyForEvaluation(): boolean { return this.state.initialized && !this.closed; }
   isClosed(): boolean { return this.closed; }
 
-  diagnostics(): Diagnostics { return this.state.diagnostics(this.currentRevision(), this.currentEtag()); }
+  diagnostics(): Diagnostics {
+    return this.state.diagnostics(this.currentRevision(), this.currentEtag(), this.refreshError);
+  }
   currentRevision(): number { return this.snapshot?.revision ?? (this.empty ? this.emptyRevision : 0); }
   currentEtag(): string { return this.snapshot?.etag ?? ''; }
   setSseConnected(connected: boolean): void { this.state.setSseConnected(connected); }
@@ -237,22 +242,21 @@ export class SnapshotRuntime implements ProviderRuntime {
       if (responseEtag !== null && tagForWeakComparison(responseEtag) !== tagForWeakComparison(current.etag)) {
         throw new Error('304 response ETag does not match the conditional request');
       }
-      this.generation += 1;
-      const wasStale = this.state.refreshSuccess(SnapshotSource.Endpoint, false);
-      if (emitEvents && wasStale) this.events.ready(current.revision);
+      this.markRefreshSuccess(current.revision, emitEvents, false);
       await this.saveCache(current, cacheEpoch);
       return;
     }
     if (response.status !== 200) {
       const revision = response.status === 404 ? emptyViewRevision(response.body) : undefined;
-      if (revision !== undefined && revision >= this.emptyRevision && (!current || revision > current.revision)) {
+      if (revision !== undefined) {
+        if (revision < this.emptyRevision || (current && revision <= current.revision)) {
+          throw new Error('VIEW_EMPTY revision is older than or conflicts with an applied revision');
+        }
         const changed = !this.empty || revision !== this.emptyRevision;
         this.emptyRevision = revision;
         if (changed) await this.invalidate(revision);
         this.empty = true;
-        this.generation += 1;
-        const wasStale = this.state.refreshSuccess(SnapshotSource.Endpoint, false);
-        if (emitEvents && (wasStale || current)) this.events.ready(revision);
+        this.markRefreshSuccess(revision, emitEvents, false, !!current);
         if (emitEvents && current) this.events.changed(Object.keys(current.data.flags as JsonObject).sort(), revision);
         return;
       }
@@ -263,7 +267,7 @@ export class SnapshotRuntime implements ProviderRuntime {
     await candidate.verifyDeliveredIntegrity({}, this.config.requireSignedSnapshots);
     this.verifyScope(candidate);
     if (responseEtag !== null && tagForWeakComparison(responseEtag) !== tagForWeakComparison(candidate.etag)) {
-      throw new Error('snapshot response ETag does not match the signed document');
+      throw new Error('snapshot response ETag does not match the snapshot document');
     }
     if (candidate.revision <= this.emptyRevision) throw new Error('snapshot revision is at or below the empty-view revision');
     if (current && candidate.revision < current.revision) throw new Error(`snapshot revision regressed from ${current.revision} to ${candidate.revision}`);
@@ -271,12 +275,12 @@ export class SnapshotRuntime implements ProviderRuntime {
     await this.guardSnapshot(candidate);
     this.syncInvalidation();
     if (generation !== this.generation) throw new Error('snapshot response was superseded by invalidation');
+    const wasEmpty = this.empty;
     this.empty = false;
-    this.generation += 1;
-    const wasStale = this.state.refreshSuccess(SnapshotSource.Endpoint, true);
     this.snapshot = candidate;
-    if (emitEvents && wasStale) this.events.ready(candidate.revision);
-    if (emitEvents && current && current.revision !== candidate.revision) this.events.changed(changedFlagKeys(current, candidate), candidate.revision);
+    this.markRefreshSuccess(candidate.revision, emitEvents, true, wasEmpty);
+    if (emitEvents && wasEmpty) this.events.changed(Object.keys(candidate.data.flags as JsonObject).sort(), candidate.revision);
+    else if (emitEvents && current && current.revision !== candidate.revision) this.events.changed(changedFlagKeys(current, candidate), candidate.revision);
     await this.saveCache(candidate, cacheEpoch);
   }
 
@@ -304,12 +308,23 @@ export class SnapshotRuntime implements ProviderRuntime {
     }
   }
 
+  private markRefreshSuccess(revision: number, emitEvents: boolean, loaded: boolean, viewChanged = false): void {
+    this.generation += 1;
+    const wasStale = this.state.refreshSuccess(SnapshotSource.Endpoint, loaded);
+    const notify = wasStale || this.refreshError || viewChanged;
+    this.refreshError = false;
+    if (emitEvents && notify) this.events.ready(revision);
+  }
+
   private markRefreshFailure(error: unknown, emitEvents: boolean): void {
     const hadSnapshot = !!this.snapshot;
     const wasStale = this.state.refreshFailure(error, hadSnapshot);
     this.logger.warn('gfeature snapshot refresh failed', error);
     if (emitEvents && hadSnapshot && !wasStale) this.events.stale(message(error));
-    else if (emitEvents && !hadSnapshot) this.events.error(message(error));
+    else if (emitEvents && !hadSnapshot) {
+      this.refreshError = true;
+      this.events.error(message(error));
+    }
   }
 
   private verifyScope(snapshot: Snapshot): void {

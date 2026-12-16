@@ -4,7 +4,6 @@ import {
 } from '@openfeature/web-sdk';
 import { cachedContextKey } from './context.js';
 
-type Binding = [provider: Provider, context?: EvaluationContext | undefined] | [domain: string, provider: Provider, context?: EvaluationContext | undefined];
 type ProviderEvent = Parameters<OpenFeatureEventEmitter['emit']>[0];
 type OnBind = (domain: string | undefined, root: Provider) => (context: EvaluationContext | undefined) => void;
 const bindings = new WeakMap<Provider, OnBind>();
@@ -20,11 +19,16 @@ interface Registration {
 }
 const views = new WeakMap<Provider, Registration>();
 const owners = new WeakMap<Provider, number>();
-const standalone = new WeakMap<Provider, Provider>();
+const nativeViews = new WeakMap<Provider, Provider>();
+const nativeRoots = new WeakMap<Provider, Provider>();
 const eventSource = Symbol('binding');
 
+function leaves(root: Provider): Provider[] {
+  return root instanceof MultiProvider ? root.providerEntries.flatMap(entry => leaves(entry.provider)) : [root];
+}
+
 function membersOf(root: Provider): Provider[] {
-  return root instanceof MultiProvider ? [...new Set(root.providerEntries.flatMap(entry => membersOf(entry.provider)))] : [root];
+  return [...new Set(leaves(root))];
 }
 
 export function hasMember(root: Provider, member: Provider): boolean {
@@ -47,12 +51,88 @@ export function scopeEvent<T extends object>(details: T, key?: string): T {
   return details;
 }
 
+// One identity per native root, one per domain for GFeature. Count a shared
+// leaf only once in each tree, even when it occurs in multiple nested branches.
+function retain(root: Provider, members: Provider[]): () => Promise<void> {
+  const owned = new Set([root, ...members]);
+  for (const member of owned) owners.set(member, (owners.get(member) ?? 0) + 1);
+  return async () => {
+    for (const member of owned) {
+      const remaining = owners.get(member)! - 1;
+      if (remaining) owners.set(member, remaining);
+      else owners.delete(member);
+    }
+    if (owners.has(root)) return;
+    const unused = members.filter(member => !owners.has(member));
+    // Native MultiProvider.onClose walks every branch, including shared leaves.
+    if (root instanceof MultiProvider && unused.length !== leaves(root).length) {
+      const results = await Promise.allSettled(unused.map(async member => member.onClose?.()));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+    } else {
+      await root.onClose?.();
+    }
+  };
+}
+
+function evaluator(root: Provider): Provider {
+  return {
+    metadata: root.metadata,
+    runsOn: root.runsOn ?? 'client',
+    resolveBooleanEvaluation: root.resolveBooleanEvaluation.bind(root),
+    resolveStringEvaluation: root.resolveStringEvaluation.bind(root),
+    resolveNumberEvaluation: root.resolveNumberEvaluation.bind(root),
+    resolveObjectEvaluation: root.resolveObjectEvaluation.bind(root),
+    ...(root.track ? { track: root.track.bind(root) } : {}),
+  };
+}
+
+// Keep the native provider's own receiver, events and initialization semantics.
+// A provider may be frozen, or registered before the first GFeature import.
+function nativeView(root: Provider, members: Provider[]): Provider {
+  const existing = nativeViews.get(root);
+  if (existing) return existing;
+  const release = retain(root, members);
+  const view: Provider = {
+    ...evaluator(root),
+    get hooks() { return root.hooks ?? []; },
+    ...(root.events ? { events: root.events } : {}),
+    ...(root.initialize ? { initialize: root.initialize.bind(root) } : {}),
+    ...(root.onContextChange ? { onContextChange: root.onContextChange.bind(root) } : {}),
+    async onClose() {
+      if (nativeViews.get(root) !== view) return;
+      nativeViews.delete(root);
+      await release();
+    },
+  };
+  nativeViews.set(root, view);
+  nativeRoots.set(view, root);
+  return view;
+}
+
+// Upgrade only overlapping native registrations in place. Re-registering them
+// would initialize them again and close the instance we are about to share.
+function protectSharedProviders(): void {
+  const wrappers = [OpenFeature['_defaultProvider'], ...OpenFeature['_domainScopedProviders'].values()];
+  const pending = wrappers.filter(({ provider }) => !views.has(provider) && !nativeRoots.has(provider))
+    .map(wrapper => ({ wrapper, members: membersOf(wrapper.provider) }));
+  // Adopting a composite may reveal another shared leaf in an earlier domain.
+  let changed;
+  do {
+    changed = false;
+    for (const { wrapper, members } of pending) {
+      if (nativeRoots.has(wrapper.provider) || !members.some(member => owners.has(member))) continue;
+      wrapper.provider = nativeView(wrapper.provider, members);
+      changed = true;
+    }
+  } while (changed);
+}
+
 // OpenFeature keys initialization, Ready and domain reconciliation by provider identity.
 // Each registration owns its own lifecycle while the actual evaluators can be shared.
 function bind(root: Provider, domain: string | undefined, members: Provider[]): Provider {
-  const owned = new Set([root, ...members]);
   const reused = owners.has(root);
-  for (const member of owned) owners.set(member, (owners.get(member) ?? 0) + 1);
+  const releaseOwnership = retain(root, members);
+  if (members.some(member => !bindings.has(member))) protectSharedProviders();
   const releases = members.map(member => bindings.get(member)?.(domain, root));
   const events = new OpenFeatureEventEmitter();
   const unsubscribe: Array<() => void> = [];
@@ -92,15 +172,9 @@ function bind(root: Provider, domain: string | undefined, members: Provider[]): 
   }
   let closed = false;
   const view: Provider = {
-    metadata: root.metadata,
-    runsOn: 'client',
-    events,
+    ...evaluator(root),
     get hooks() { return root.hooks ?? []; },
-    resolveBooleanEvaluation: root.resolveBooleanEvaluation.bind(root),
-    resolveStringEvaluation: root.resolveStringEvaluation.bind(root),
-    resolveNumberEvaluation: root.resolveNumberEvaluation.bind(root),
-    resolveObjectEvaluation: root.resolveObjectEvaluation.bind(root),
-    ...(root.track ? { track: root.track.bind(root) } : {}),
+    events,
     async onContextChange(previous, next) {
       if (cachedContextKey(binding.context) !== cachedContextKey(next)) statuses.clear();
       binding.context = next;
@@ -141,59 +215,48 @@ function bind(root: Provider, domain: string | undefined, members: Provider[]): 
     async onClose() {
       if (closed) return;
       closed = true;
-      if (standalone.get(root) === view) standalone.delete(root);
+      views.delete(view);
       for (const remove of unsubscribe) remove();
       for (const release of releases) release?.(binding.context);
-      for (const member of owned) {
-        const remaining = owners.get(member)! - 1;
-        if (remaining) owners.set(member, remaining);
-        else owners.delete(member);
-      }
-      if (owners.has(root)) return;
-      if (root instanceof MultiProvider && members.some(isInUse)) {
-        const results = await Promise.allSettled(members.filter(member => !isInUse(member)).map(member => member.onClose?.()));
-        for (const result of results) if (result.status === 'rejected') throw result.reason;
-      } else {
-        await root.onClose?.();
-      }
+      await releaseOwnership();
     },
   };
   views.set(view, binding);
   return view;
 }
 
-function isInUse(member: Provider): boolean {
-  return owners.has(member) || OpenFeature['allProviders'].includes(member);
+let registeredProvider: typeof OpenFeature.getProvider | undefined;
+
+// A provider may leave a domain and later return with the same metadata.
+export function assignmentOwner(domain: string | undefined, metadata: object): object {
+  const binding = registeredProvider?.(domain);
+  return binding?.metadata === metadata ? binding : metadata;
 }
 
 export function observeBindings(provider: Provider, onBind: OnBind): void {
   bindings.set(provider, onBind);
+  if (!registeredProvider) registeredProvider = installBindings();
 }
 
-// Install before the first call can evaluate an inline provider constructor.
-function installBindings(): void {
-  const set = OpenFeature.setProvider.bind(OpenFeature) as (...args: Binding) => typeof OpenFeature;
-  const wait = OpenFeature.setProviderAndWait.bind(OpenFeature) as (...args: Binding) => Promise<void>;
+// Both public registration methods call setAwaitableProvider after evaluating
+// their arguments. This also covers setProvider(new GFeatureWebProvider(...)).
+function installBindings(): typeof OpenFeature.getProvider {
+  const set = OpenFeature['setAwaitableProvider'].bind(OpenFeature);
   const get = OpenFeature.getProvider.bind(OpenFeature);
-  // Core keeps its first implicit emitter subscribed even after a named binding
-  // replaces the default. Deliver tagged provider events only to the current view.
-  const emitterFor = OpenFeature['buildAndCacheEventEmitterForClient'].bind(OpenFeature);
   const guarded = new WeakSet<object>();
-  OpenFeature['buildAndCacheEventEmitterForClient'] = domain => {
-    const emitter = emitterFor(domain);
-    if (domain && !guarded.has(emitter)) {
-      guarded.add(emitter);
-      const emit = emitter.emit.bind(emitter);
-      emitter.emit = (type, details) => {
-        const origin = (details as { [eventSource]?: symbol } | undefined)?.[eventSource];
-        if (!origin || origin === views.get(get(domain))?.token) emit(type, details);
-      };
-    }
-    return emitter;
-  };
+  function guardDomain(domain: string): void {
+    const emitter = OpenFeature['buildAndCacheEventEmitterForClient'](domain);
+    if (guarded.has(emitter)) return;
+    guarded.add(emitter);
+    const emit = emitter.emit.bind(emitter);
+    emitter.emit = (type, details) => {
+      const origin = (details as { [eventSource]?: symbol } | undefined)?.[eventSource];
+      if (!origin || origin === views.get(get(domain))?.token) emit(type, details);
+    };
+  }
   OpenFeature.getProvider = (domain?: string) => {
     const current = get(domain);
-    return views.get(current)?.root ?? current;
+    return views.get(current)?.root ?? nativeRoots.get(current) ?? current;
   };
 
   // Native reconciliation looks up the domain again when a request completes.
@@ -205,7 +268,7 @@ function installBindings(): void {
   ) => {
     const view = wrapper.provider;
     const binding = views.get(view);
-    if (!binding || standalone.get(binding.root) === view) return reconcile(domain, wrapper, previous, next);
+    if (!binding) return reconcile(domain, wrapper, previous, next);
     const generation = ++binding.generation;
     const current = () => generation === binding.generation && view === get(domain);
     const emit = (event: ProviderEvents, message?: string) => {
@@ -232,115 +295,81 @@ function installBindings(): void {
     }
   };
 
-  function prepare(args: Binding): Binding {
-    const [domain, root, context] = typeof args[0] === 'string'
-      ? [args[0], args[1] as Provider, args[2]] as const
-      : [undefined, args[0], args[1] as EvaluationContext | undefined] as const;
+  // Track inherited registrations by wrapper, so clearProviders and explicit
+  // replacements naturally retire them with the corresponding OpenFeature entry.
+  const inherited = new WeakSet<ProviderWrapper<Provider, ProviderStatus>>();
+  function register(domain: string | undefined, root: Provider, follow = false): Promise<void> | void {
     const members = membersOf(root);
-    // A separately registered closeable child also needs a lease. Core can
-    // otherwise close it while a GFeature composite still serves another domain.
-    if (!members.some(member => bindings.has(member))) {
-      if (root instanceof MultiProvider || !root.onClose || root.runsOn !== 'client') return args;
-      let view = standalone.get(root);
-      if (!view) {
-        view = bind(root, undefined, members);
-        // Share one identity and leave the external provider's initialization
-        // and context-change semantics to OpenFeature.
-        if (root.initialize) view.initialize = root.initialize.bind(root);
-        else delete view.initialize;
-        if (root.onContextChange) view.onContextChange = root.onContextChange.bind(root);
-        else delete view.onContextChange;
-        standalone.set(root, view);
-      }
-      return domain === undefined ? [view, context] : [domain, view, context];
+    let view = root;
+    if (members.some(member => bindings.has(member))) {
+      const current = get(domain);
+      const previous = views.get(current);
+      const same = previous?.root === root && previous.domain === domain &&
+        ![ProviderStatus.ERROR, ProviderStatus.FATAL].includes(OpenFeature.getClient(domain).providerStatus) &&
+        cachedContextKey(previous.context) === cachedContextKey(OpenFeature.getContext(domain));
+      view = same ? current : bind(root, domain, members);
+    } else if (members.some(member => owners.has(member))) {
+      view = nativeView(root, members);
+      protectSharedProviders();
     }
-    const current = get(domain);
-    const previous = views.get(current);
-    const same = previous?.root === root && previous.domain === domain &&
-      ![ProviderStatus.ERROR, ProviderStatus.FATAL].includes(OpenFeature['getProviderStatus'](domain)) &&
-      (!context || cachedContextKey(context) === cachedContextKey(OpenFeature.getContext(domain)));
-    const view = same ? current : bind(root, domain, members);
-    return domain === undefined ? [view, context] : [domain, view, context];
-  }
-  // Upstream reconciles a named context only when it has a named provider.
-  // Materialize that binding on demand and keep it following the default.
-  function managedDefault(): boolean {
-    const bound = views.get(get());
-    return !!bound && membersOf(bound.root).some(member => bindings.has(member));
-  }
-  const domains = new Map<string, 'explicit' | 'inherited' | 'bound'>();
-  const setContext = OpenFeature.setContext.bind(OpenFeature);
-  OpenFeature.setContext = (domainOrContext: string | EvaluationContext, context?: EvaluationContext) => {
-    if (typeof domainOrContext !== 'string') return setContext(domainOrContext);
-    const domain = domainOrContext;
-    const unbound = get(domain) === get();
-    if (unbound && domains.get(domain) !== 'explicit') {
-      if (managedDefault()) {
-        domains.set(domain, 'bound');
-        // Register with the previous context so native reconciliation sees the
-        // transition and delivers ContextChanged after the new cache is ready.
-        const bound = wait(...prepare([domain, OpenFeature.getProvider()]));
-        return Promise.all([bound, setContext(domain, context!)]).then(() => undefined);
-      }
-      if (!domains.has(domain)) domains.set(domain, 'inherited');
-    }
-    return setContext(domain, context!);
-  };
-
-  function following(args: Binding): Binding[] {
-    if (typeof args[0] === 'string') {
-      const domain = args[0];
-      // An upstream registration of the already-active default is a no-op.
-      if (get(domain) !== get() || domains.get(domain) === 'bound') domains.set(domain, 'explicit');
-      return [];
-    }
-    const result: Binding[] = [];
-    for (const [domain, binding] of domains) {
-      if (binding === 'bound' || (binding === 'inherited' && managedDefault())) {
-        domains.set(domain, 'bound');
-        result.push(prepare([domain, args[0]]));
+    // Core keeps implicit listeners after a named binding replaces the default.
+    if (domain && (views.has(get(domain)) || views.has(view))) guardDomain(domain);
+    const registration = set(domain, view);
+    if (domain) {
+      const wrapper = OpenFeature['_domainScopedProviders'].get(domain);
+      if (wrapper) {
+        if (follow) inherited.add(wrapper);
+        else inherited.delete(wrapper);
       }
     }
-    return result;
-  }
-  const clear = OpenFeature.clearProviders.bind(OpenFeature);
-  OpenFeature.clearProviders = () => { domains.clear(); return clear(); };
-  function waitForBinding(prepared: Binding): Promise<void> {
-    const view = typeof prepared[0] === 'string' ? prepared[1] as Provider : prepared[0];
-    const registration = wait(...prepared);
     const binding = views.get(view);
     const pending = binding?.generation ? binding.change : binding?.initialization;
     return pending ? Promise.all([registration, pending]).then(() => undefined) : registration;
   }
-  function reconcileInherited(args: Binding): Promise<void>[] {
-    if (typeof args[0] === 'string') return [];
-    const next = args[1] as EvaluationContext | undefined;
-    if (!next) return [];
-    const key = cachedContextKey(next);
-    const pending: Promise<void>[] = [];
-    for (const [domain, wrapper] of OpenFeature['_domainScopedProviders']) {
+
+  const setContext = OpenFeature.setContext.bind(OpenFeature);
+  OpenFeature.setContext = (domainOrContext: string | EvaluationContext, context?: EvaluationContext) => {
+    if (typeof domainOrContext !== 'string') return setContext(domainOrContext);
+    const domain = domainOrContext;
+    if (views.has(get()) && !OpenFeature['_domainScopedProviders'].has(domain)) {
+      const bound = register(domain, OpenFeature.getProvider(), true);
+      return Promise.all([bound, setContext(domain, context!)]).then(() => undefined);
+    }
+    return setContext(domain, context!);
+  };
+
+  OpenFeature['setAwaitableProvider'] = (domainOrProvider, provider) => {
+    const domain = typeof domainOrProvider === 'string' ? domainOrProvider : undefined;
+    const root = typeof domainOrProvider === 'object' ? domainOrProvider : provider;
+    if (!root) return set(domainOrProvider, provider);
+    if (domain) return register(domain, root);
+    const ready = register(undefined, root);
+    const pending: (Promise<void> | void)[] = [ready];
+    const next = OpenFeature.getContext();
+    const scoped = OpenFeature['_domainScopedProviders'];
+    const contexts = OpenFeature['_domainScopedContext'];
+    for (const [name, wrapper] of scoped) {
+      if (inherited.has(wrapper)) {
+        pending.push(register(name, root, true));
+        continue;
+      }
       const binding = views.get(wrapper.provider);
-      if (!binding || standalone.get(binding.root) === wrapper.provider || OpenFeature['_domainScopedContext'].has(domain)) continue;
-      if (cachedContextKey(binding.context) !== key) {
-        pending.push(OpenFeature['runProviderContextChangeHandler'](domain, wrapper, binding.context ?? {}, next));
+      if (!binding || contexts.has(name)) continue;
+      if (cachedContextKey(binding.context) !== cachedContextKey(next)) {
+        pending.push(OpenFeature['runProviderContextChangeHandler'](name, wrapper, binding.context ?? {}, next));
       } else if (binding.change) {
-        // The existing reconciliation reports failures through the domain's Error event.
         pending.push(binding.change.catch(() => undefined));
       }
     }
-    return pending;
-  }
-  OpenFeature.setProviderAndWait = (...args: Binding) => {
-    const ready = waitForBinding(prepare(args));
-    const followers = following(args);
-    return Promise.all([ready, ...followers.map(waitForBinding), ...reconcileInherited(args)]).then(() => undefined);
+    // Named contexts may already exist before the first provider is created.
+    if (views.has(get())) {
+      for (const name of contexts.keys()) {
+        if (!scoped.has(name)) pending.push(register(name, root, true));
+      }
+    }
+    return pending.length === 1 ? ready : Promise.all(pending).then(() => undefined);
   };
-  OpenFeature.setProvider = (...args: Binding) => {
-    const api = set(...prepare(args));
-    for (const binding of following(args)) set(...binding);
-    void Promise.all(reconcileInherited(args)).catch(() => undefined);
-    return api;
-  };
+  return get;
 }
 
 export function enableContextFailover(root: MultiProvider): void {
@@ -351,5 +380,3 @@ export function enableContextFailover(root: MultiProvider): void {
   // Start every child before yielding so all release the previous user's assignment.
   root.onContextChange = (previous, next) => runChildren(root, async child => child.onContextChange?.(previous, next));
 }
-
-installBindings();

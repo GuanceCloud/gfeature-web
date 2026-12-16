@@ -56,13 +56,6 @@ export class GFeatureWebProvider implements Provider {
     this.sourceDiagnostics = rumSource(this.config, context => this.runtime.diagnostics(context));
     this.telemetry = new Telemetry(this.config);
     if (this.telemetry.enabled) decisionReporters.set(this, this.telemetry);
-    this.guanceRum = this.config.guanceRum
-      ? new GuanceRumBridge(this.config.guanceRum, this.metadata, domain => this.domains.add(domain), this.sourceDiagnostics, this.config.logger)
-      : undefined;
-    this.hooks = [
-      ...(this.telemetry.enabled ? [new TelemetryHook(this.telemetry)] : []),
-      ...(this.guanceRum ? [this.guanceRum.hook] : []),
-    ];
     const events: RuntimeEvents = {
       syncContext: () => this.guanceRum?.syncContext(),
       stale: (eventMessage, key) => { this.guanceRum?.syncContext(); this.events.emit(ProviderEvents.Stale, scopeEvent({ message: eventMessage }, key)); },
@@ -73,6 +66,15 @@ export class GFeatureWebProvider implements Provider {
     this.runtime = this.config.mode === Mode.RemoteOfrep
       ? new RemoteRuntime(this.config, this.telemetry, events)
       : new SnapshotRuntime(this.config, this.telemetry, events);
+    // Runtime construction can reject an invalid initial snapshot. Install
+    // the shared client tracking observer only after that validation succeeds.
+    this.guanceRum = this.config.guanceRum
+      ? new GuanceRumBridge(this.config.guanceRum, this.metadata, domain => this.domains.add(domain), this.sourceDiagnostics, this.config.logger)
+      : undefined;
+    this.hooks = [
+      ...(this.telemetry.enabled ? [new TelemetryHook(this.telemetry)] : []),
+      ...(this.guanceRum ? [this.guanceRum.hook] : []),
+    ];
     observeBindings(this, (domain, root) => {
       this.domains.add(domain);
       if (root instanceof MultiProvider) {
@@ -151,6 +153,8 @@ export class GFeatureWebProvider implements Provider {
 
   async onClose(): Promise<void> {
     this.domains.clear();
+    // OpenFeature can make the replacement visible before shutdown completes.
+    this.guanceRum?.close();
     const closing = this.runtime.shutdown();
     await Promise.allSettled([
       ...(this.initializing ? [this.initializing] : []),
@@ -158,8 +162,7 @@ export class GFeatureWebProvider implements Provider {
       ...this.healthChecks,
       ...this.pendingTracks,
     ]);
-    try { await closing; }
-    finally { this.guanceRum?.close(); }
+    await closing;
   }
 
   resolveBooleanEvaluation(flagKey: string, defaultValue: boolean, context: EvaluationContext, _logger: Logger): ResolutionDetails<boolean> {
@@ -241,6 +244,7 @@ export class GFeatureWebProvider implements Provider {
 
   diagnostics(): Diagnostics { return this.runtime.diagnostics(); }
 
+  /** @deprecated Always fails. Signing keys are unsupported for checksum-only delivery. */
   async updateTrustedSigningKeys(keys: Record<string, TrustedKey>): Promise<void> {
     if (!(this.runtime instanceof SnapshotRuntime)) throw new Error('trusted signing keys are only used in local snapshot mode');
     await this.runtime.updateTrustedSigningKeys(keys);
